@@ -22,24 +22,24 @@ export function activate(context: vscode.ExtensionContext): void {
   const editorSync = new EditorSyncManager();
   const cursorManager = new CursorManager(editorSync);
 
-  const output = vscode.window.createOutputChannel('CodeTogether');
+  const output = vscode.window.createOutputChannel('VibeTogether');
 
   const sidebar = new SidebarViewProvider((action) => {
     switch (action.type) {
       case 'startHost':
-        void vscode.commands.executeCommand('codetogether.startSession');
+        void vscode.commands.executeCommand('vibetogether.startSession');
         break;
       case 'joinGuest':
         void joinSession(action.payload);
         break;
       case 'stopSession':
-        void vscode.commands.executeCommand('codetogether.stopSession');
+        void vscode.commands.executeCommand('vibetogether.stopSession');
         break;
       case 'copyInvite':
-        void vscode.commands.executeCommand('codetogether.copyInvite');
+        void vscode.commands.executeCommand('vibetogether.copyInvite');
         break;
       case 'toggleReadOnly':
-        void vscode.commands.executeCommand('codetogether.toggleReadOnly');
+        void vscode.commands.executeCommand('vibetogether.toggleReadOnly');
         break;
       case 'followUser':
         if (action.payload) {
@@ -57,8 +57,8 @@ export function activate(context: vscode.ExtensionContext): void {
         sidebar.updateState({ liveKeystrokeSync: next });
         vscode.window.showInformationMessage(
           next
-            ? 'CodeTogether: Edits now sync live as you type.'
-            : 'CodeTogether: Edits now sync only when you save (Free Hand).'
+            ? 'VibeTogether: Edits now sync live as you type.'
+            : 'VibeTogether: Edits now sync only when you save (Free Hand).'
         );
         break;
       }
@@ -84,7 +84,7 @@ export function activate(context: vscode.ExtensionContext): void {
               name?: string;
               color?: string;
             };
-            const cfg = vscode.workspace.getConfiguration('codetogether');
+            const cfg = vscode.workspace.getConfiguration('vibetogether');
             if (typeof parsed.name === 'string') {
               void cfg.update(
                 'displayName',
@@ -121,7 +121,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.StatusBarAlignment.Left,
     100
   );
-  statusBar.command = 'codetogether.panel.focus';
+  statusBar.command = 'vibetogether.panel.focus';
   updateStatusBar('idle', 0);
   statusBar.show();
 
@@ -141,12 +141,12 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   function getDisplayName(): string {
-    const cfg = vscode.workspace.getConfiguration('codetogether');
+    const cfg = vscode.workspace.getConfiguration('vibetogether');
     return cfg.get<string>('displayName', '').trim();
   }
 
   function getCursorColor(): string {
-    const cfg = vscode.workspace.getConfiguration('codetogether');
+    const cfg = vscode.workspace.getConfiguration('vibetogether');
     const configured = cfg.get<string>('cursorColor', '#61AFEF').trim();
     return /^#[0-9a-fA-F]{6}$/.test(configured) ? configured : '#61AFEF';
   }
@@ -161,14 +161,14 @@ export function activate(context: vscode.ExtensionContext): void {
     count: number
   ): void {
     if (mode === 'idle') {
-      statusBar.text = '$(broadcast) CodeTogether';
+      statusBar.text = '$(broadcast) VibeTogether';
       statusBar.tooltip = 'Start or join an unlimited live coding session';
     } else if (mode === 'host') {
       statusBar.text = `$(radio-tower) Hosting (${count})`;
-      statusBar.tooltip = 'CodeTogether Host Session active (no time limit)';
+      statusBar.tooltip = 'VibeTogether Host Session active (no time limit)';
     } else {
       statusBar.text = `$(plug) Connected (${count})`;
-      statusBar.tooltip = 'CodeTogether Guest Session active (no time limit)';
+      statusBar.tooltip = 'VibeTogether Guest Session active (no time limit)';
     }
   }
 
@@ -180,7 +180,7 @@ export function activate(context: vscode.ExtensionContext): void {
   async function startHostSession(): Promise<void> {
     if (hostServer || guestClient) {
       vscode.window.showWarningMessage(
-        'A CodeTogether session is already active. Stop it first.'
+        'A VibeTogether session is already active. Stop it first.'
       );
       return;
     }
@@ -188,12 +188,12 @@ export function activate(context: vscode.ExtensionContext): void {
     const folder = vscode.workspace.workspaceFolders?.[0];
     if (!folder || folder.uri.scheme !== 'file') {
       vscode.window.showErrorMessage(
-        'Open a local workspace folder before hosting a CodeTogether session.'
+        'Open a local workspace folder before hosting a VibeTogether session.'
       );
       return;
     }
 
-    const cfg = vscode.workspace.getConfiguration('codetogether');
+    const cfg = vscode.workspace.getConfiguration('vibetogether');
     const preferredPort = cfg.get<number>('port', 48231);
     const readOnlyByDefault = cfg.get<boolean>('readOnlyByDefault', false);
     const displayName = getDisplayName() || 'Host';
@@ -278,18 +278,18 @@ export function activate(context: vscode.ExtensionContext): void {
 
       updateStatusBar('host', 1);
       vscode.window.showInformationMessage(
-        `CodeTogether session started on port ${port}! Invite link copied to clipboard.`
+        `VibeTogether session started on port ${port}! Invite link copied to clipboard.`
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      vscode.window.showErrorMessage(`Failed to start CodeTogether host: ${msg}`);
+      vscode.window.showErrorMessage(`Failed to start VibeTogether host: ${msg}`);
     }
   }
 
   async function joinSession(prefilledUrl?: string): Promise<void> {
     if (hostServer || guestClient) {
       vscode.window.showWarningMessage(
-        'A CodeTogether session is already active. Stop it first.'
+        'A VibeTogether session is already active. Stop it first.'
       );
       return;
     }
@@ -297,7 +297,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const inviteUrl =
       prefilledUrl ||
       (await vscode.window.showInputBox({
-        prompt: 'Paste the CodeTogether invite link from your host',
+        prompt: 'Paste the VibeTogether invite link from your host',
         placeHolder: 'ws://192.168.1.10:48231?token=...',
         ignoreFocusOut: true,
       }));
@@ -329,7 +329,7 @@ export function activate(context: vscode.ExtensionContext): void {
         if (!hasPair) {
           vscode.workspace.updateWorkspaceFolders(0, 0, {
             uri: pairRoot,
-            name: `CodeTogether: ${info.workspaceName}`,
+            name: `VibeTogether: ${info.workspaceName}`,
           });
         }
 
@@ -349,13 +349,13 @@ export function activate(context: vscode.ExtensionContext): void {
 
         updateStatusBar('guest', info.participants.length);
         vscode.window.showInformationMessage(
-          `Joined CodeTogether workspace "${info.workspaceName}"!`
+          `Joined VibeTogether workspace "${info.workspaceName}"!`
         );
       },
       onDisconnected: (reason) => {
         cleanupSession();
         vscode.window.showInformationMessage(
-          `CodeTogether session ended: ${reason}`
+          `VibeTogether session ended: ${reason}`
         );
       },
       onParticipantsChanged: (participants) => {
@@ -437,17 +437,17 @@ export function activate(context: vscode.ExtensionContext): void {
   }
 
   context.subscriptions.push(
-    vscode.commands.registerCommand('codetogether.startSession', () =>
+    vscode.commands.registerCommand('vibetogether.startSession', () =>
       startHostSession()
     ),
-    vscode.commands.registerCommand('codetogether.joinSession', () =>
+    vscode.commands.registerCommand('vibetogether.joinSession', () =>
       joinSession()
     ),
-    vscode.commands.registerCommand('codetogether.stopSession', () => {
+    vscode.commands.registerCommand('vibetogether.stopSession', () => {
       cleanupSession();
-      vscode.window.showInformationMessage('CodeTogether session stopped.');
+      vscode.window.showInformationMessage('VibeTogether session stopped.');
     }),
-    vscode.commands.registerCommand('codetogether.copyInvite', async () => {
+    vscode.commands.registerCommand('vibetogether.copyInvite', async () => {
       if (!hostServer) {
         vscode.window.showWarningMessage('You are not hosting a session.');
         return;
@@ -457,7 +457,7 @@ export function activate(context: vscode.ExtensionContext): void {
       await vscode.env.clipboard.writeText(link);
       vscode.window.showInformationMessage('Invite link copied to clipboard!');
     }),
-    vscode.commands.registerCommand('codetogether.toggleReadOnly', () => {
+    vscode.commands.registerCommand('vibetogether.toggleReadOnly', () => {
       if (!hostServer) {
         vscode.window.showWarningMessage(
           'Only the host can toggle read-only mode.'
@@ -468,7 +468,7 @@ export function activate(context: vscode.ExtensionContext): void {
       sidebar.updateState({ readOnly: hostServer.readOnly });
     }),
     vscode.commands.registerCommand(
-      'codetogether.followUser',
+      'vibetogether.followUser',
       (participantId?: string) => {
         if (participantId) {
           const followingId = cursorManager.toggleFollow(participantId);

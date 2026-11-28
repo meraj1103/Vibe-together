@@ -19,7 +19,7 @@ export interface SidebarState {
 }
 
 export class SidebarViewProvider implements vscode.WebviewViewProvider {
-  public static readonly viewType = 'codetogether.panel';
+  public static readonly viewType = 'vibetogether.panel';
 
   private view?: vscode.WebviewView;
   private state: SidebarState = {
@@ -247,7 +247,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
 <body>
   <div id="idle-view" class="card">
     <div class="title-row">
-      <span class="title">CodeTogether</span>
+      <span class="title">VibeTogether</span>
       <span class="badge">No Time Limit</span>
     </div>
     <p class="muted">

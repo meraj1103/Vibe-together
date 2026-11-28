@@ -1,9 +1,9 @@
 {
-  "name": "codetogether-antigravity",
-  "displayName": "CodeTogether — Unlimited Live Coding",
+  "name": "vibetogether",
+  "displayName": "VibeTogether — Unlimited Live Coding",
   "description": "Zero-time-limit, peer-hosted live collaborative coding for Antigravity & VS Code. Share your workspace, edit in real time, see live cursors, follow teammates, and chat — no accounts or session limits.",
   "version": "1.0.0",
-  "publisher": "codetogether-local",
+  "publisher": "vibetogether",
   "license": "MIT",
   "engines": {
     "vscode": "^1.85.0"
@@ -19,72 +19,72 @@
   "contributes": {
     "commands": [
       {
-        "command": "codetogether.startSession",
-        "title": "CodeTogether: Start Hosting Session",
+        "command": "vibetogether.startSession",
+        "title": "VibeTogether: Start Hosting Session",
         "icon": "$(broadcast)"
       },
       {
-        "command": "codetogether.joinSession",
-        "title": "CodeTogether: Join Session",
+        "command": "vibetogether.joinSession",
+        "title": "VibeTogether: Join Session",
         "icon": "$(plug)"
       },
       {
-        "command": "codetogether.stopSession",
-        "title": "CodeTogether: Leave / Stop Session",
+        "command": "vibetogether.stopSession",
+        "title": "VibeTogether: Leave / Stop Session",
         "icon": "$(debug-disconnect)"
       },
       {
-        "command": "codetogether.copyInvite",
-        "title": "CodeTogether: Copy Invite Link",
+        "command": "vibetogether.copyInvite",
+        "title": "VibeTogether: Copy Invite Link",
         "icon": "$(copy)"
       },
       {
-        "command": "codetogether.toggleReadOnly",
-        "title": "CodeTogether: Toggle Guest Read-Only Mode",
+        "command": "vibetogether.toggleReadOnly",
+        "title": "VibeTogether: Toggle Guest Read-Only Mode",
         "icon": "$(lock)"
       },
       {
-        "command": "codetogether.followUser",
-        "title": "CodeTogether: Follow Participant"
+        "command": "vibetogether.followUser",
+        "title": "VibeTogether: Follow Participant"
       }
     ],
     "viewsContainers": {
       "activitybar": [
         {
-          "id": "codetogether",
-          "title": "CodeTogether",
+          "id": "vibetogether",
+          "title": "VibeTogether",
           "icon": "media/icon.svg"
         }
       ]
     },
     "views": {
-      "codetogether": [
+      "vibetogether": [
         {
           "type": "webview",
-          "id": "codetogether.panel",
+          "id": "vibetogether.panel",
           "name": "Live Session"
         }
       ]
     },
     "configuration": {
-      "title": "CodeTogether",
+      "title": "VibeTogether",
       "properties": {
-        "codetogether.displayName": {
+        "vibetogether.displayName": {
           "type": "string",
           "default": "",
           "description": "Your display name shown to other participants (defaults to OS username)."
         },
-        "codetogether.cursorColor": {
+        "vibetogether.cursorColor": {
           "type": "string",
           "default": "#61AFEF",
           "description": "Your preferred cursor and badge hex color in live sessions."
         },
-        "codetogether.port": {
+        "vibetogether.port": {
           "type": "number",
           "default": 48231,
           "description": "Default TCP port for the embedded host WebSocket server (0 = random available port)."
         },
-        "codetogether.readOnlyByDefault": {
+        "vibetogether.readOnlyByDefault": {
           "type": "boolean",
           "default": false,
           "description": "Start new host sessions with guests in read-only mode."

@@ -74,7 +74,7 @@ export class HostServer {
     return new Promise((resolve, reject) => {
       const server = http.createServer((req, res) => {
         res.writeHead(200, { 'Content-Type': 'text/plain' });
-        res.end(`CodeTogether Live Server (${this.workspaceName})\n`);
+        res.end(`VibeTogether Live Server (${this.workspaceName})\n`);
       });
 
       const wss = new WebSocketServer({ server });
