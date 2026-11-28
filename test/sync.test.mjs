@@ -1,0 +1,149 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { applyEditsToText, transformEdits } from '../dist-test/ot.js';
+import { HostServer } from '../dist-test/hostServer.js';
+import { GuestClient, parseInviteUrl } from '../dist-test/guestClient.js';
+
+test('OT transforms concurrent edits to identical text', () => {
+  const initial = 'hello world';
+  // User A inserts "beautiful " at offset 6
+  const editA = [{ offset: 6, length: 0, text: 'beautiful ' }];
+  // User B appends "!" at offset 11
+  const editB = [{ offset: 11, length: 0, text: '!' }];
+
+  const afterA = applyEditsToText(initial, editA);
+  const transformedB = transformEdits(editB, editA, false);
+  const finalAB = applyEditsToText(afterA, transformedB);
+
+  const afterB = applyEditsToText(initial, editB);
+  const transformedA = transformEdits(editA, editB, true);
+  const finalBA = applyEditsToText(afterB, transformedA);
+
+  assert.equal(finalAB, 'hello beautiful world!');
+  assert.equal(finalBA, 'hello beautiful world!');
+});
+
+test('parseInviteUrl normalizes ws URL and extracts token', () => {
+  const parsed = parseInviteUrl('192.168.1.50:48231?token=abcd1234');
+  assert.ok(parsed);
+  assert.equal(parsed.token, 'abcd1234');
+  assert.equal(parsed.wsUrl, 'ws://192.168.1.50:48231/');
+  assert.equal(parseInviteUrl('invalid-no-token'), null);
+});
+
+test('HostServer and GuestClient sync files, block traversal, and exchange chat', async () => {
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ct-test-'));
+  await fs.promises.writeFile(path.join(tmpDir, 'hello.txt'), 'line 1\n', 'utf8');
+
+  const receivedHostEdits = [];
+  const receivedHostChats = [];
+
+  const host = new HostServer(tmpDir, 'test-ws', 'Alice', '#FF5500', false, {
+    onParticipantsChanged: () => {},
+    onChatMessage: (m) => receivedHostChats.push(m),
+    onRemoteDocChange: (relPath, version, edits) => {
+      receivedHostEdits.push({ relPath, version, edits });
+    },
+    onReadDocumentText: async (relPath) => {
+      try {
+        return await fs.promises.readFile(path.join(tmpDir, relPath), 'utf8');
+      } catch {
+        return null;
+      }
+    },
+    onSaveDocument: async () => {},
+    onRemoteCursor: () => {},
+    onLog: () => {},
+  });
+
+  const port = await host.start(0);
+  const invite = host.getInviteLinks().local;
+
+  // Reject invalid token
+  const badGuest = new GuestClient({
+    onConnected: () => {},
+    onDisconnected: () => {},
+    onParticipantsChanged: () => {},
+    onReadOnlyChanged: () => {},
+    onFsEvents: () => {},
+    onDocSnapshot: () => {},
+    onRemoteDocChange: () => {},
+    onRemoteCursor: () => {},
+    onChatMessage: () => {},
+    onLog: () => {},
+  });
+  await assert.rejects(
+    badGuest.connect(`ws://127.0.0.1:${port}?token=wrong`, 'Eve'),
+    /Invalid session token/
+  );
+
+  // Valid guest connects
+  const guestChats = [];
+  const guest = new GuestClient({
+    onConnected: () => {},
+    onDisconnected: () => {},
+    onParticipantsChanged: () => {},
+    onReadOnlyChanged: () => {},
+    onFsEvents: () => {},
+    onDocSnapshot: () => {},
+    onRemoteDocChange: () => {},
+    onRemoteCursor: () => {},
+    onChatMessage: (m) => guestChats.push(m),
+    onLog: () => {},
+  });
+
+  await guest.connect(invite, 'Bob', '#00CC88');
+  const bob = host.getParticipants().find((p) => p.name === 'Bob');
+  assert.ok(bob);
+  assert.equal(bob.color, '#00CC88');
+  assert.equal(bob.canFreeHand, true);
+
+  host.setParticipantFreeHand(bob.id, false);
+  await new Promise((r) => setTimeout(r, 50));
+  const updatedBob = guest.participants.find((p) => p.id === bob.id);
+  assert.equal(updatedBob?.canFreeHand, false);
+
+  // Readdir & readfile
+  const entries = await guest.readdir('');
+  assert.deepEqual(entries, [['hello.txt', 1]]);
+
+  const content = await guest.readfile('hello.txt');
+  assert.equal(Buffer.from(content).toString('utf8'), 'line 1\n');
+
+  // Path traversal must be rejected
+  await assert.rejects(guest.readfile('../../etc/passwd'), /Access denied/);
+
+  // Writefile & read-only enforcement
+  await guest.writefile('new.txt', Buffer.from('created by guest', 'utf8'));
+  const diskText = await fs.promises.readFile(path.join(tmpDir, 'new.txt'), 'utf8');
+  assert.equal(diskText, 'created by guest');
+
+  host.setReadOnly(true);
+  await assert.rejects(
+    guest.writefile('blocked.txt', Buffer.from('nope', 'utf8')),
+    /read-only/i
+  );
+
+  // Chat round-trip
+  guest.sendChat('Hey Alice!');
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(receivedHostChats.length, 1);
+  assert.equal(receivedHostChats[0].text, 'Hey Alice!');
+  assert.equal(guestChats.length, 1);
+
+  // Guest edits a different file in-memory when host is read-write
+  host.setReadOnly(false);
+  guest.openDoc('hello.txt');
+  await new Promise((r) => setTimeout(r, 50));
+  guest.sendDocChange('hello.txt', [{ offset: 7, length: 0, text: 'line 2\n' }]);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(receivedHostEdits.length, 1);
+  assert.equal(receivedHostEdits[0].relPath, 'hello.txt');
+
+  guest.disconnect();
+  host.stop();
+  await fs.promises.rm(tmpDir, { recursive: true, force: true });
+});
