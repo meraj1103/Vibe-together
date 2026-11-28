@@ -5,6 +5,10 @@
   "version": "1.0.0",
   "publisher": "vibetogether",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/meraj1103/Vibe-together.git"
+  },
   "engines": {
     "vscode": "^1.85.0"
   },
