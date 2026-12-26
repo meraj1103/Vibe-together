@@ -51,6 +51,11 @@
       {
         "command": "vibetogether.followUser",
         "title": "VibeTogether: Follow Participant"
+      },
+      {
+        "command": "vibetogether.shareSelection",
+        "title": "VibeTogether: Share Selection to Chat",
+        "icon": "$(comment)"
       }
     ],
     "viewsContainers": {

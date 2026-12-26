@@ -130,9 +130,36 @@ test('HostServer and GuestClient sync files, block traversal, and exchange chat'
   // Chat round-trip
   guest.sendChat('Hey Alice!');
   await new Promise((r) => setTimeout(r, 80));
-  assert.equal(receivedHostChats.length, 1);
-  assert.equal(receivedHostChats[0].text, 'Hey Alice!');
-  assert.equal(guestChats.length, 1);
+  const userHostChats = receivedHostChats.filter((m) => m.kind !== 'system');
+  assert.equal(userHostChats.length, 1);
+  assert.equal(userHostChats[0].text, 'Hey Alice!');
+  assert.ok(guestChats.some((m) => m.kind !== 'system' && m.text === 'Hey Alice!'));
+
+  // System notices for join and read-only changes
+  assert.ok(
+    receivedHostChats.some((m) => m.kind === 'system' && /joined the session/i.test(m.text))
+  );
+  assert.ok(
+    guestChats.some((m) => m.kind === 'system' && /Read-Only/i.test(m.text))
+  );
+
+  // CodeRef round-trip in chat
+  guest.sendChat('Check this line', {
+    path: 'hello.txt',
+    startLine: 1,
+    endLine: 1,
+    snippet: 'line 1',
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  const refMsg = receivedHostChats.find((m) => m.codeRef);
+  assert.ok(refMsg);
+  assert.equal(refMsg.codeRef.path, 'hello.txt');
+  assert.equal(refMsg.codeRef.startLine, 1);
+  assert.equal(refMsg.codeRef.snippet, 'line 1');
+
+  // Latency measurement (ping/pong ran right after welcome)
+  assert.equal(typeof guest.latencyMs, 'number');
+  assert.ok(guest.latencyMs >= 0);
 
   // Guest edits a different file in-memory when host is read-write
   host.setReadOnly(false);
@@ -144,6 +171,84 @@ test('HostServer and GuestClient sync files, block traversal, and exchange chat'
   assert.equal(receivedHostEdits[0].relPath, 'hello.txt');
 
   guest.disconnect();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(
+    receivedHostChats.some((m) => m.kind === 'system' && /left the session/i.test(m.text))
+  );
   host.stop();
+  await fs.promises.rm(tmpDir, { recursive: true, force: true });
+});
+
+test('GuestClient auto-reconnects after unexpected host disconnect', async () => {
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ct-reconn-'));
+  const makeHost = () =>
+    new HostServer(tmpDir, 'reconn-ws', 'Host', '#FF5500', false, {
+      onParticipantsChanged: () => {},
+      onChatMessage: () => {},
+      onRemoteDocChange: () => {},
+      onReadDocumentText: async () => null,
+      onSaveDocument: async () => {},
+      onRemoteCursor: () => {},
+      onLog: () => {},
+    });
+
+  const host1 = makeHost();
+  const port = await host1.start(0);
+  const token = host1.token;
+  const invite = `ws://127.0.0.1:${port}?token=${token}`;
+
+  let reconnectingEvents = 0;
+  let reconnected = false;
+  let latencyUpdates = 0;
+
+  const guest = new GuestClient({
+    onConnected: () => {},
+    onDisconnected: () => {},
+    onReconnecting: () => {
+      reconnectingEvents += 1;
+    },
+    onReconnected: () => {
+      reconnected = true;
+    },
+    onLatencyChanged: () => {
+      latencyUpdates += 1;
+    },
+    onParticipantsChanged: () => {},
+    onReadOnlyChanged: () => {},
+    onFsEvents: () => {},
+    onDocSnapshot: () => {},
+    onRemoteDocChange: () => {},
+    onRemoteCursor: () => {},
+    onChatMessage: () => {},
+    onLog: () => {},
+  });
+
+  await guest.connect(invite, 'Bob', '#00CC88');
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(latencyUpdates >= 1);
+
+  // Stop host1 abruptly and start host2 with the same port & token
+  host1.stop();
+  await new Promise((r) => setTimeout(r, 150));
+  assert.ok(reconnectingEvents >= 1);
+
+  const host2 = new HostServer(tmpDir, 'reconn-ws', 'Host', '#FF5500', false, {
+    onParticipantsChanged: () => {},
+    onChatMessage: () => {},
+    onRemoteDocChange: () => {},
+    onReadDocumentText: async () => null,
+    onSaveDocument: async () => {},
+    onRemoteCursor: () => {},
+    onLog: () => {},
+  });
+  Object.defineProperty(host2, 'token', { value: token });
+  await host2.start(port);
+
+  // Wait for first reconnect attempt (1s backoff)
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.equal(reconnected, true);
+
+  guest.disconnect();
+  host2.stop();
   await fs.promises.rm(tmpDir, { recursive: true, force: true });
 });

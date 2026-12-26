@@ -11,6 +11,13 @@ export interface SelectionRange {
   endCol: number;
 }
 
+export interface CodeRef {
+  path: string;
+  startLine: number;
+  endLine: number;
+  snippet?: string;
+}
+
 export interface Participant {
   id: string;
   name: string;
@@ -19,6 +26,7 @@ export interface Participant {
   canFreeHand: boolean;
   activeFile: string | null;
   selections: SelectionRange[];
+  latencyMs?: number;
 }
 
 export interface ChatMessage {
@@ -28,6 +36,8 @@ export interface ChatMessage {
   color: string;
   text: string;
   timestamp: number;
+  kind?: 'chat' | 'system';
+  codeRef?: CodeRef;
 }
 
 export type FsOp =
@@ -136,6 +146,8 @@ export type ProtocolMessage =
       color: string;
       text: string;
       timestamp: number;
+      kind?: 'chat' | 'system';
+      codeRef?: CodeRef;
     }
   | {
       type: 'ping';

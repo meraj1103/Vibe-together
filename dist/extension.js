@@ -3936,7 +3936,7 @@ var HostServer = class {
         this.wss = wss;
         this.heartbeatTimer = setInterval(() => {
           this.broadcast({ type: "ping", ts: Date.now() });
-        }, 25e3);
+        }, 1e4);
         this.callbacks.onLog(`Host server started on port ${this.port}`);
         this.callbacks.onParticipantsChanged(this.getParticipants());
         resolve2(this.port);
@@ -3987,7 +3987,9 @@ var HostServer = class {
   setReadOnly(readOnly) {
     this.readOnly = readOnly;
     this.broadcast({ type: "set_readonly", readOnly });
-    this.callbacks.onLog(`Guest mode set to ${readOnly ? "Read-Only" : "Read-Write"}`);
+    const label = readOnly ? "Read-Only" : "Read-Write";
+    this.emitSystemNotice(`Host switched session to ${label}`);
+    this.callbacks.onLog(`Guest mode set to ${label}`);
   }
   setParticipantFreeHand(participantId, canFreeHand) {
     for (const [, p] of this.clients) {
@@ -4008,19 +4010,35 @@ var HostServer = class {
         ws.close(4001, "Kicked by host");
         this.clients.delete(ws);
         this.broadcastParticipants();
+        this.emitSystemNotice(`${p.name} was removed by the host`);
         this.callbacks.onLog(`Removed ${p.name}`);
         break;
       }
     }
   }
-  sendHostChat(text) {
+  emitSystemNotice(text) {
+    const msg = {
+      id: crypto.randomBytes(6).toString("hex"),
+      senderId: "system",
+      senderName: "System",
+      color: "#888888",
+      text,
+      timestamp: Date.now(),
+      kind: "system"
+    };
+    this.callbacks.onChatMessage(msg);
+    this.broadcast({ type: "chat", ...msg });
+  }
+  sendHostChat(text, codeRef) {
     const msg = {
       id: crypto.randomBytes(6).toString("hex"),
       senderId: this.hostParticipant.id,
       senderName: this.hostParticipant.name,
       color: this.hostParticipant.color,
       text,
-      timestamp: Date.now()
+      timestamp: Date.now(),
+      kind: "chat",
+      ...codeRef ? { codeRef } : {}
     };
     this.callbacks.onChatMessage(msg);
     this.broadcast({ type: "chat", ...msg });
@@ -4118,7 +4136,9 @@ var HostServer = class {
           readOnly: this.readOnly,
           participants: this.getParticipants()
         });
+        this.send(ws, { type: "ping", ts: Date.now() });
         this.broadcastParticipants();
+        this.emitSystemNotice(`${participant2.name} joined the session`);
         this.callbacks.onLog(`${participant2.name} joined the session`);
         return;
       }
@@ -4133,6 +4153,7 @@ var HostServer = class {
         this.clients.delete(ws);
         this.broadcastParticipants();
         this.callbacks.onRemoteCursor(participant.id, null, []);
+        this.emitSystemNotice(`${participant.name} left the session`);
         this.callbacks.onLog(`${participant.name} left the session`);
       }
     });
@@ -4142,8 +4163,17 @@ var HostServer = class {
       case "ping":
         this.send(ws, { type: "pong", ts: msg.ts });
         break;
-      case "pong":
+      case "pong": {
+        if (typeof msg.ts === "number") {
+          const rtt = Math.max(0, Date.now() - msg.ts);
+          const prev = participant.latencyMs;
+          participant.latencyMs = rtt;
+          if (prev === void 0 || Math.abs(rtt - prev) >= 5) {
+            this.broadcastParticipants();
+          }
+        }
         break;
+      }
       case "fs_req":
         await this.handleFsReq(ws, msg);
         break;
@@ -4241,13 +4271,21 @@ var HostServer = class {
         break;
       }
       case "chat": {
+        const sanitizedRef = msg.codeRef && typeof msg.codeRef.path === "string" && typeof msg.codeRef.startLine === "number" && typeof msg.codeRef.endLine === "number" ? {
+          path: msg.codeRef.path,
+          startLine: Math.max(1, Math.floor(msg.codeRef.startLine)),
+          endLine: Math.max(1, Math.floor(msg.codeRef.endLine)),
+          ...typeof msg.codeRef.snippet === "string" ? { snippet: msg.codeRef.snippet.slice(0, 400) } : {}
+        } : void 0;
         const chatMsg = {
           id: msg.id || crypto.randomBytes(6).toString("hex"),
           senderId: participant.id,
           senderName: participant.name,
           color: participant.color,
           text: msg.text,
-          timestamp: Date.now()
+          timestamp: Date.now(),
+          kind: "chat",
+          ...sanitizedRef ? { codeRef: sanitizedRef } : {}
         };
         this.callbacks.onChatMessage(chatMsg);
         this.broadcast({ type: "chat", ...chatMsg });
@@ -4382,6 +4420,7 @@ var HostServer = class {
 
 // src/guestClient.ts
 var crypto2 = __toESM(require("crypto"));
+var RECONNECT_DELAYS_MS = [1e3, 2e3, 4e3, 8e3, 15e3, 15e3];
 var GuestClient = class {
   constructor(callbacks) {
     this.callbacks = callbacks;
@@ -4390,17 +4429,32 @@ var GuestClient = class {
   pendingFs = /* @__PURE__ */ new Map();
   docVersions = /* @__PURE__ */ new Map();
   heartbeatTimer = null;
+  reconnectTimer = null;
+  reconnectAttempt = 0;
+  manualDisconnect = false;
+  hasConnectedOnce = false;
+  lastInviteUrl = "";
+  lastDisplayName = "";
+  lastColor;
   participantId = "";
   sessionId = "";
   workspaceName = "";
   readOnly = false;
   participants = [];
-  async connect(inviteUrl, displayName, color) {
+  latencyMs = null;
+  async connect(inviteUrl, displayName, color, isReconnect = false) {
     const parsed = parseInviteUrl(inviteUrl);
     if (!parsed) {
       throw new Error(
         "Invalid invite link. Expected format: ws://host:port?token=..."
       );
+    }
+    this.lastInviteUrl = inviteUrl;
+    this.lastDisplayName = displayName;
+    this.lastColor = color;
+    if (!isReconnect) {
+      this.manualDisconnect = false;
+      this.reconnectAttempt = 0;
     }
     return new Promise((resolve2, reject) => {
       let settled = false;
@@ -4415,7 +4469,7 @@ var GuestClient = class {
         });
         this.heartbeatTimer = setInterval(() => {
           this.send({ type: "ping", ts: Date.now() });
-        }, 25e3);
+        }, 1e4);
       });
       ws.on("message", (raw) => {
         let msg;
@@ -4425,22 +4479,31 @@ var GuestClient = class {
           return;
         }
         if (msg.type === "welcome") {
+          const wasReconnect = this.hasConnectedOnce;
+          this.hasConnectedOnce = true;
+          this.reconnectAttempt = 0;
           this.participantId = msg.participantId;
           this.sessionId = msg.sessionId;
           this.workspaceName = msg.workspaceName;
           this.readOnly = msg.readOnly;
           this.participants = msg.participants;
+          this.send({ type: "ping", ts: Date.now() });
           if (!settled) {
             settled = true;
             resolve2();
           }
-          this.callbacks.onConnected({
+          const info = {
             participantId: msg.participantId,
             sessionId: msg.sessionId,
             workspaceName: msg.workspaceName,
             readOnly: msg.readOnly,
             participants: msg.participants
-          });
+          };
+          if (wasReconnect && this.callbacks.onReconnected) {
+            this.callbacks.onReconnected(info);
+          } else {
+            this.callbacks.onConnected(info);
+          }
           return;
         }
         if (msg.type === "error" && !settled) {
@@ -4458,24 +4521,60 @@ var GuestClient = class {
         }
       });
       ws.on("close", (_code, reason) => {
-        this.cleanup();
+        this.cleanupSocket();
         const reasonText = reason?.toString() || "Connection closed";
         if (!settled) {
           settled = true;
           reject(new Error(reasonText));
+        } else if (this.hasConnectedOnce && !this.manualDisconnect) {
+          this.scheduleReconnect(reasonText);
         } else {
           this.callbacks.onDisconnected(reasonText);
         }
       });
     });
   }
+  scheduleReconnect(reasonText) {
+    if (this.manualDisconnect) return;
+    const maxAttempts = RECONNECT_DELAYS_MS.length;
+    if (this.reconnectAttempt >= maxAttempts) {
+      this.callbacks.onDisconnected(
+        `${reasonText} (failed to reconnect after ${maxAttempts} attempts)`
+      );
+      return;
+    }
+    const delayMs = RECONNECT_DELAYS_MS[this.reconnectAttempt];
+    this.reconnectAttempt += 1;
+    this.callbacks.onLog(
+      `Connection lost (${reasonText}). Reconnecting in ${Math.round(delayMs / 1e3)}s (attempt ${this.reconnectAttempt}/${maxAttempts})...`
+    );
+    this.callbacks.onReconnecting?.(this.reconnectAttempt, maxAttempts, delayMs);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.manualDisconnect) return;
+      void this.connect(
+        this.lastInviteUrl,
+        this.lastDisplayName,
+        this.lastColor,
+        true
+      ).catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.scheduleReconnect(msg);
+      });
+    }, delayMs);
+  }
   disconnect() {
+    this.manualDisconnect = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (this.ws) {
       this.ws.close(1e3, "Guest left session");
     }
-    this.cleanup();
+    this.cleanupSocket();
   }
-  cleanup() {
+  cleanupSocket() {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
@@ -4564,7 +4663,7 @@ var GuestClient = class {
       selections
     });
   }
-  sendChat(text) {
+  sendChat(text, codeRef) {
     const me = this.participants.find((p) => p.id === this.participantId);
     this.send({
       type: "chat",
@@ -4573,13 +4672,21 @@ var GuestClient = class {
       senderName: me?.name || "Guest",
       color: me?.color || "#61AFEF",
       text,
-      timestamp: Date.now()
+      timestamp: Date.now(),
+      kind: "chat",
+      ...codeRef ? { codeRef } : {}
     });
   }
   handleMessage(msg) {
     switch (msg.type) {
       case "ping":
         this.send({ type: "pong", ts: msg.ts });
+        break;
+      case "pong":
+        if (typeof msg.ts === "number") {
+          this.latencyMs = Math.max(0, Date.now() - msg.ts);
+          this.callbacks.onLatencyChanged?.(this.latencyMs);
+        }
         break;
       case "fs_res": {
         const pending = this.pendingFs.get(msg.reqId);
@@ -4602,6 +4709,7 @@ var GuestClient = class {
         this.callbacks.onReadOnlyChanged(msg.readOnly);
         break;
       case "kick":
+        this.manualDisconnect = true;
         this.callbacks.onLog(msg.reason || "You were removed by the host");
         this.disconnect();
         break;
@@ -4642,7 +4750,9 @@ var GuestClient = class {
           senderName: msg.senderName,
           color: msg.color,
           text: msg.text,
-          timestamp: msg.timestamp
+          timestamp: msg.timestamp,
+          kind: msg.kind,
+          codeRef: msg.codeRef
         });
         break;
     }
@@ -5226,6 +5336,8 @@ var SidebarViewProvider = class {
     followingId: null,
     freeHandAllowed: true,
     liveKeystrokeSync: true,
+    latencyMs: null,
+    reconnecting: null,
     participants: [],
     chat: []
   };
@@ -5416,14 +5528,94 @@ var SidebarViewProvider = class {
   .chat-msg {
     font-size: 12px;
     line-height: 1.35;
-    padding: 4px 6px;
+    padding: 5px 7px;
     border-radius: 4px;
     background: var(--vscode-textCodeBlock-background, rgba(128,128,128,0.08));
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .chat-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
   }
   .chat-sender {
     font-weight: 600;
     font-size: 11px;
-    margin-right: 6px;
+  }
+  .chat-time {
+    font-size: 10px;
+    color: var(--vscode-descriptionForeground);
+    opacity: 0.8;
+  }
+  .chat-system {
+    font-size: 10.5px;
+    font-style: italic;
+    color: var(--vscode-descriptionForeground);
+    text-align: center;
+    padding: 2px 4px;
+    opacity: 0.9;
+  }
+  .file-link {
+    color: var(--vscode-textLink-foreground, #3794ff);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
+    font-family: var(--vscode-editor-font-family, monospace);
+    font-size: 11px;
+  }
+  .file-link:hover {
+    color: var(--vscode-textLink-activeForeground, #4fa8ff);
+  }
+  .code-ref {
+    margin-top: 2px;
+    border: 1px solid var(--vscode-widget-border, rgba(128,128,128,0.25));
+    border-radius: 4px;
+    padding: 5px 6px;
+    background: var(--vscode-editor-background, rgba(0,0,0,0.18));
+    cursor: pointer;
+    transition: border-color 0.12s ease;
+  }
+  .code-ref:hover {
+    border-color: var(--vscode-focusBorder, #007acc);
+  }
+  .code-ref-loc {
+    font-family: var(--vscode-editor-font-family, monospace);
+    font-size: 10.5px;
+    color: var(--vscode-textLink-foreground, #3794ff);
+    font-weight: 600;
+    margin-bottom: 2px;
+  }
+  .code-ref-snippet {
+    font-family: var(--vscode-editor-font-family, monospace);
+    font-size: 10px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    margin: 0;
+    opacity: 0.9;
+    max-height: 78px;
+    overflow: hidden;
+  }
+  .latency-pill {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: var(--vscode-textCodeBlock-background, rgba(128,128,128,0.18));
+    color: var(--vscode-foreground);
+  }
+  .latency-pill.good { color: #73c991; }
+  .latency-pill.warn { color: #e2c08d; }
+  .latency-pill.bad { color: #f48771; }
+  .reconnect-banner {
+    font-size: 11px;
+    padding: 6px 8px;
+    border-radius: 4px;
+    background: var(--vscode-inputValidation-warningBackground, rgba(204,167,0,0.16));
+    border: 1px solid var(--vscode-inputValidation-warningBorder, #cca700);
+    color: var(--vscode-foreground);
   }
   .hidden { display: none !important; }
 </style>
@@ -5458,8 +5650,12 @@ var SidebarViewProvider = class {
     <div class="card">
       <div class="title-row">
         <span id="session-mode-label" class="title">Hosting</span>
-        <span id="session-ro-badge" class="badge">Read-Write</span>
+        <div class="row" style="gap: 4px;">
+          <span id="latency-badge" class="latency-pill hidden"></span>
+          <span id="session-ro-badge" class="badge">Read-Write</span>
+        </div>
       </div>
+      <div id="reconnect-banner" class="reconnect-banner hidden"></div>
       <div class="muted" id="session-ws-name"></div>
 
       <div id="invite-section" class="hidden" style="display: flex; flex-direction: column; gap: 6px;">
@@ -5491,12 +5687,13 @@ var SidebarViewProvider = class {
     <div class="card">
       <div class="title-row">
         <span class="title">Session Chat</span>
+        <button id="btn-share-sel" class="secondary small" title="Share active editor selection to chat">Share Selection</button>
       </div>
       <div id="chat-list" class="chat-list">
         <div class="muted">No messages yet.</div>
       </div>
       <form id="chat-form" class="row">
-        <input id="chat-input" type="text" placeholder="Message teammates..." />
+        <input id="chat-input" type="text" placeholder="Message teammates or file.ts:42..." />
         <button type="submit" class="secondary">Send</button>
       </form>
     </div>
@@ -5513,6 +5710,8 @@ var SidebarViewProvider = class {
     const inviteSection = document.getElementById('invite-section');
     const inviteText = document.getElementById('invite-text');
     const modeLabel = document.getElementById('session-mode-label');
+    const latencyBadge = document.getElementById('latency-badge');
+    const reconnectBanner = document.getElementById('reconnect-banner');
     const roBadge = document.getElementById('session-ro-badge');
     const wsName = document.getElementById('session-ws-name');
     const btnRo = document.getElementById('btn-ro');
@@ -5567,6 +5766,12 @@ var SidebarViewProvider = class {
       vscode.postMessage({ type: 'stopSession' });
     });
 
+    document.getElementById('btn-share-sel').addEventListener('click', () => {
+      const note = chatInput.value.trim();
+      vscode.postMessage({ type: 'shareSelection', payload: note });
+      chatInput.value = '';
+    });
+
     document.getElementById('chat-form').addEventListener('submit', (e) => {
       e.preventDefault();
       const text = chatInput.value.trim();
@@ -5579,8 +5784,52 @@ var SidebarViewProvider = class {
       return String(s)
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
     }
+
+    function formatTime(ts) {
+      if (!ts) return '';
+      const d = new Date(ts);
+      const hh = String(d.getHours()).padStart(2, '0');
+      const mm = String(d.getMinutes()).padStart(2, '0');
+      return hh + ':' + mm;
+    }
+
+    function renderChatText(text) {
+      const escaped = escapeHtml(text);
+      const re = /([A-Za-z0-9_./\\-]+.[A-Za-z0-9]{1,10}):(d+)(?:-(d+))?/g;
+      return escaped.replace(re, (match, filePath, startLine, endLine) => {
+        const end = endLine || startLine;
+        return (
+          '<span class="file-link" data-path="' +
+          filePath.replace(/\\/g, '/') +
+          '" data-start="' +
+          startLine +
+          '" data-end="' +
+          end +
+          '">' +
+          match +
+          '</span>'
+        );
+      });
+    }
+
+    chatList.addEventListener('click', (e) => {
+      const target = e.target;
+      if (!(target instanceof Element)) return;
+      const el = target.closest('.file-link, .code-ref');
+      if (!el) return;
+      const p = el.getAttribute('data-path');
+      const s = Number(el.getAttribute('data-start') || '1');
+      const end = Number(el.getAttribute('data-end') || String(s));
+      if (p) {
+        vscode.postMessage({
+          type: 'openCodeRef',
+          payload: JSON.stringify({ path: p, startLine: s, endLine: end }),
+        });
+      }
+    });
 
     window.addEventListener('message', (event) => {
       const msg = event.data;
@@ -5606,6 +5855,28 @@ var SidebarViewProvider = class {
       roBadge.textContent = st.readOnly ? 'Read-Only' : 'Read-Write';
       btnRo.textContent = st.readOnly ? 'Switch to Read-Write' : 'Switch to Read-Only';
       wsName.textContent = 'Workspace: ' + (st.workspaceName || 'Session');
+
+      if (st.reconnecting) {
+        reconnectBanner.classList.remove('hidden');
+        reconnectBanner.textContent =
+          'Connection lost. Reconnecting (attempt ' +
+          st.reconnecting.attempt +
+          '/' +
+          st.reconnecting.maxAttempts +
+          ')...';
+      } else {
+        reconnectBanner.classList.add('hidden');
+      }
+
+      if (st.mode === 'guest' && st.latencyMs !== null && !st.reconnecting) {
+        latencyBadge.classList.remove('hidden', 'good', 'warn', 'bad');
+        latencyBadge.textContent = st.latencyMs + ' ms';
+        if (st.latencyMs < 80) latencyBadge.classList.add('good');
+        else if (st.latencyMs < 200) latencyBadge.classList.add('warn');
+        else latencyBadge.classList.add('bad');
+      } else {
+        latencyBadge.classList.add('hidden');
+      }
 
       if (!st.freeHandAllowed) {
         freeHandBtn.disabled = true;
@@ -5644,11 +5915,15 @@ var SidebarViewProvider = class {
 
         const left = document.createElement('div');
         left.className = 'p-info';
+        const latencySuffix =
+          !p.isHost && typeof p.latencyMs === 'number'
+            ? ' \u2022 ' + p.latencyMs + ' ms'
+            : '';
         left.innerHTML =
           '<span class="dot" style="background:' + escapeHtml(p.color) + '"></span>' +
           '<div style="min-width:0;">' +
             '<div class="p-name">' + escapeHtml(p.name) + (p.isHost ? ' (Host)' : '') + (isSelf ? ' (You)' : '') + '</div>' +
-            '<div class="p-file">' + escapeHtml(p.activeFile || 'Idle') + '</div>' +
+            '<div class="p-file">' + escapeHtml((p.activeFile || 'Idle') + latencySuffix) + '</div>' +
           '</div>';
 
         row.appendChild(left);
@@ -5689,13 +5964,46 @@ var SidebarViewProvider = class {
       } else {
         chatList.innerHTML = '';
         for (const c of st.chat) {
+          if (c.kind === 'system') {
+            const sys = document.createElement('div');
+            sys.className = 'chat-system';
+            sys.textContent = c.text + (c.timestamp ? ' \xB7 ' + formatTime(c.timestamp) : '');
+            chatList.appendChild(sys);
+            continue;
+          }
+
           const div = document.createElement('div');
           div.className = 'chat-msg';
-          div.innerHTML =
-            '<span class="chat-sender" style="color:' + escapeHtml(c.color) + '">' +
-            escapeHtml(c.senderName) +
-            '</span>' +
-            '<span>' + escapeHtml(c.text) + '</span>';
+          let html =
+            '<div class="chat-header">' +
+              '<span class="chat-sender" style="color:' + escapeHtml(c.color) + '">' +
+              escapeHtml(c.senderName) +
+              '</span>' +
+              '<span class="chat-time">' + escapeHtml(formatTime(c.timestamp)) + '</span>' +
+            '</div>';
+
+          if (c.text) {
+            html += '<div>' + renderChatText(c.text) + '</div>';
+          }
+
+          if (c.codeRef) {
+            const loc =
+              c.codeRef.path +
+              ':' +
+              c.codeRef.startLine +
+              (c.codeRef.endLine > c.codeRef.startLine ? '-' + c.codeRef.endLine : '');
+            html +=
+              '<div class="code-ref" data-path="' + escapeHtml(c.codeRef.path) +
+              '" data-start="' + escapeHtml(c.codeRef.startLine) +
+              '" data-end="' + escapeHtml(c.codeRef.endLine) + '">' +
+                '<div class="code-ref-loc">' + escapeHtml(loc) + '</div>' +
+                (c.codeRef.snippet
+                  ? '<pre class="code-ref-snippet">' + escapeHtml(c.codeRef.snippet) + '</pre>'
+                  : '') +
+              '</div>';
+          }
+
+          div.innerHTML = html;
           chatList.appendChild(div);
         }
         chatList.scrollTop = chatList.scrollHeight;
@@ -5801,6 +6109,12 @@ function activate(context) {
           else if (guestClient) guestClient.sendChat(action.payload);
         }
         break;
+      case "shareSelection":
+        void shareSelectionToChat(action.payload);
+        break;
+      case "openCodeRef":
+        void openCodeRef(action.payload);
+        break;
     }
   });
   statusBar = vscode4.window.createStatusBarItem(
@@ -5837,16 +6151,78 @@ function activate(context) {
     displayName: getDisplayName(),
     cursorColor: getCursorColor()
   });
-  function updateStatusBar(mode, count) {
+  function updateStatusBar(mode, count, opts) {
     if (mode === "idle") {
       statusBar.text = "$(broadcast) VibeTogether";
       statusBar.tooltip = "Start or join an unlimited live coding session";
     } else if (mode === "host") {
       statusBar.text = `$(radio-tower) Hosting (${count})`;
       statusBar.tooltip = "VibeTogether Host Session active (no time limit)";
+    } else if (opts?.reconnecting) {
+      statusBar.text = "$(sync~spin) Reconnecting...";
+      statusBar.tooltip = "VibeTogether lost connection and is reconnecting...";
     } else {
-      statusBar.text = `$(plug) Connected (${count})`;
-      statusBar.tooltip = "VibeTogether Guest Session active (no time limit)";
+      const rtt = typeof opts?.latencyMs === "number" ? ` \xB7 ${opts.latencyMs}ms` : "";
+      statusBar.text = `$(plug) Connected (${count})${rtt}`;
+      statusBar.tooltip = `VibeTogether Guest Session active${rtt} (no time limit)`;
+    }
+  }
+  async function shareSelectionToChat(note) {
+    if (!hostServer && !guestClient) {
+      vscode4.window.showWarningMessage(
+        "Start or join a VibeTogether session before sharing code."
+      );
+      return;
+    }
+    const editor = vscode4.window.activeTextEditor;
+    if (!editor) {
+      vscode4.window.showWarningMessage("Open a file to share a code selection.");
+      return;
+    }
+    const relPath = editorSync.toRelPath(editor.document.uri);
+    if (!relPath) {
+      vscode4.window.showWarningMessage(
+        "Active file is outside the shared VibeTogether workspace."
+      );
+      return;
+    }
+    const sel = editor.selection;
+    const startLine = sel.start.line + 1;
+    const endLine = sel.isEmpty ? startLine : sel.end.line + 1;
+    const rawText = sel.isEmpty ? editor.document.lineAt(sel.start.line).text : editor.document.getText(sel);
+    const snippetLines = rawText.split(/\r?\n/).slice(0, 6);
+    const snippet = snippetLines.join("\n").slice(0, 300);
+    const codeRef = {
+      path: relPath,
+      startLine,
+      endLine,
+      snippet
+    };
+    const text = note?.trim() || "";
+    if (hostServer) hostServer.sendHostChat(text, codeRef);
+    else if (guestClient) guestClient.sendChat(text, codeRef);
+  }
+  async function openCodeRef(payload) {
+    if (!payload) return;
+    try {
+      const ref = JSON.parse(payload);
+      if (!ref.path) return;
+      const uri = editorSync.toUri(ref.path);
+      const doc = await vscode4.workspace.openTextDocument(uri);
+      const editor = await vscode4.window.showTextDocument(doc, {
+        preview: true
+      });
+      const startIdx = Math.max(0, (ref.startLine || 1) - 1);
+      const endIdx = Math.max(startIdx, (ref.endLine || ref.startLine || 1) - 1);
+      const clampedStart = Math.min(startIdx, Math.max(0, doc.lineCount - 1));
+      const clampedEnd = Math.min(endIdx, Math.max(0, doc.lineCount - 1));
+      const startPos = new vscode4.Position(clampedStart, 0);
+      const endPos = doc.lineAt(clampedEnd).range.end;
+      const range = new vscode4.Range(startPos, endPos);
+      editor.selection = new vscode4.Selection(startPos, startPos);
+      editor.revealRange(range, vscode4.TextEditorRevealType.InCenter);
+    } catch {
+      vscode4.window.showWarningMessage("Could not open the referenced file.");
     }
   }
   function appendChat(msg) {
@@ -5938,6 +6314,8 @@ function activate(context) {
         followingId: null,
         freeHandAllowed: true,
         liveKeystrokeSync: editorSync.isLiveKeystrokeSync(),
+        latencyMs: null,
+        reconnecting: null,
         participants: server.getParticipants(),
         chat: []
       });
@@ -5998,13 +6376,45 @@ function activate(context) {
           followingId: null,
           freeHandAllowed: cursorManager.isFreeHandAllowed(),
           liveKeystrokeSync: editorSync.isLiveKeystrokeSync(),
+          latencyMs: client.latencyMs,
+          reconnecting: null,
           participants: info.participants,
           chat: []
         });
-        updateStatusBar("guest", info.participants.length);
+        updateStatusBar("guest", info.participants.length, {
+          latencyMs: client.latencyMs
+        });
         vscode4.window.showInformationMessage(
           `Joined VibeTogether workspace "${info.workspaceName}"!`
         );
+      },
+      onReconnecting: (attempt, maxAttempts) => {
+        sidebar.updateState({ reconnecting: { attempt, maxAttempts } });
+        updateStatusBar("guest", client.participants.length, {
+          reconnecting: true
+        });
+      },
+      onReconnected: (info) => {
+        cursorManager.setParticipants(info.participants, info.participantId);
+        sidebar.updateState({
+          readOnly: info.readOnly,
+          selfId: info.participantId,
+          reconnecting: null,
+          participants: info.participants
+        });
+        updateStatusBar("guest", info.participants.length, {
+          latencyMs: client.latencyMs
+        });
+        const activeEditor = vscode4.window.activeTextEditor;
+        if (activeEditor) {
+          const relPath = editorSync.toRelPath(activeEditor.document.uri);
+          if (relPath) client.openDoc(relPath);
+        }
+        vscode4.window.showInformationMessage("Reconnected to VibeTogether session!");
+      },
+      onLatencyChanged: (latencyMs) => {
+        sidebar.updateState({ latencyMs });
+        updateStatusBar("guest", client.participants.length, { latencyMs });
       },
       onDisconnected: (reason) => {
         cleanupSession();
@@ -6014,7 +6424,9 @@ function activate(context) {
       },
       onParticipantsChanged: (participants) => {
         cursorManager.setParticipants(participants, client.participantId);
-        updateStatusBar("guest", participants.length);
+        updateStatusBar("guest", participants.length, {
+          latencyMs: client.latencyMs
+        });
         sidebar.updateState({
           participants,
           freeHandAllowed: cursorManager.isFreeHandAllowed()
@@ -6079,6 +6491,8 @@ function activate(context) {
       inviteLan: void 0,
       selfId: void 0,
       followingId: null,
+      latencyMs: null,
+      reconnecting: null,
       participants: [],
       chat: []
     });
@@ -6124,6 +6538,10 @@ function activate(context) {
           sidebar.updateState({ followingId });
         }
       }
+    ),
+    vscode4.commands.registerCommand(
+      "vibetogether.shareSelection",
+      () => shareSelectionToChat()
     )
   );
 }

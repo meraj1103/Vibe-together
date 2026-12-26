@@ -14,6 +14,8 @@ export interface SidebarState {
   followingId: string | null;
   freeHandAllowed: boolean;
   liveKeystrokeSync: boolean;
+  latencyMs: number | null;
+  reconnecting: { attempt: number; maxAttempts: number } | null;
   participants: Participant[];
   chat: ChatMessage[];
 }
@@ -31,6 +33,8 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
     followingId: null,
     freeHandAllowed: true,
     liveKeystrokeSync: true,
+    latencyMs: null,
+    reconnecting: null,
     participants: [],
     chat: [],
   };
@@ -232,14 +236,94 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
   .chat-msg {
     font-size: 12px;
     line-height: 1.35;
-    padding: 4px 6px;
+    padding: 5px 7px;
     border-radius: 4px;
     background: var(--vscode-textCodeBlock-background, rgba(128,128,128,0.08));
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .chat-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
   }
   .chat-sender {
     font-weight: 600;
     font-size: 11px;
-    margin-right: 6px;
+  }
+  .chat-time {
+    font-size: 10px;
+    color: var(--vscode-descriptionForeground);
+    opacity: 0.8;
+  }
+  .chat-system {
+    font-size: 10.5px;
+    font-style: italic;
+    color: var(--vscode-descriptionForeground);
+    text-align: center;
+    padding: 2px 4px;
+    opacity: 0.9;
+  }
+  .file-link {
+    color: var(--vscode-textLink-foreground, #3794ff);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
+    font-family: var(--vscode-editor-font-family, monospace);
+    font-size: 11px;
+  }
+  .file-link:hover {
+    color: var(--vscode-textLink-activeForeground, #4fa8ff);
+  }
+  .code-ref {
+    margin-top: 2px;
+    border: 1px solid var(--vscode-widget-border, rgba(128,128,128,0.25));
+    border-radius: 4px;
+    padding: 5px 6px;
+    background: var(--vscode-editor-background, rgba(0,0,0,0.18));
+    cursor: pointer;
+    transition: border-color 0.12s ease;
+  }
+  .code-ref:hover {
+    border-color: var(--vscode-focusBorder, #007acc);
+  }
+  .code-ref-loc {
+    font-family: var(--vscode-editor-font-family, monospace);
+    font-size: 10.5px;
+    color: var(--vscode-textLink-foreground, #3794ff);
+    font-weight: 600;
+    margin-bottom: 2px;
+  }
+  .code-ref-snippet {
+    font-family: var(--vscode-editor-font-family, monospace);
+    font-size: 10px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    margin: 0;
+    opacity: 0.9;
+    max-height: 78px;
+    overflow: hidden;
+  }
+  .latency-pill {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: var(--vscode-textCodeBlock-background, rgba(128,128,128,0.18));
+    color: var(--vscode-foreground);
+  }
+  .latency-pill.good { color: #73c991; }
+  .latency-pill.warn { color: #e2c08d; }
+  .latency-pill.bad { color: #f48771; }
+  .reconnect-banner {
+    font-size: 11px;
+    padding: 6px 8px;
+    border-radius: 4px;
+    background: var(--vscode-inputValidation-warningBackground, rgba(204,167,0,0.16));
+    border: 1px solid var(--vscode-inputValidation-warningBorder, #cca700);
+    color: var(--vscode-foreground);
   }
   .hidden { display: none !important; }
 </style>
@@ -274,8 +358,12 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
     <div class="card">
       <div class="title-row">
         <span id="session-mode-label" class="title">Hosting</span>
-        <span id="session-ro-badge" class="badge">Read-Write</span>
+        <div class="row" style="gap: 4px;">
+          <span id="latency-badge" class="latency-pill hidden"></span>
+          <span id="session-ro-badge" class="badge">Read-Write</span>
+        </div>
       </div>
+      <div id="reconnect-banner" class="reconnect-banner hidden"></div>
       <div class="muted" id="session-ws-name"></div>
 
       <div id="invite-section" class="hidden" style="display: flex; flex-direction: column; gap: 6px;">
@@ -307,12 +395,13 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
     <div class="card">
       <div class="title-row">
         <span class="title">Session Chat</span>
+        <button id="btn-share-sel" class="secondary small" title="Share active editor selection to chat">Share Selection</button>
       </div>
       <div id="chat-list" class="chat-list">
         <div class="muted">No messages yet.</div>
       </div>
       <form id="chat-form" class="row">
-        <input id="chat-input" type="text" placeholder="Message teammates..." />
+        <input id="chat-input" type="text" placeholder="Message teammates or file.ts:42..." />
         <button type="submit" class="secondary">Send</button>
       </form>
     </div>
@@ -329,6 +418,8 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
     const inviteSection = document.getElementById('invite-section');
     const inviteText = document.getElementById('invite-text');
     const modeLabel = document.getElementById('session-mode-label');
+    const latencyBadge = document.getElementById('latency-badge');
+    const reconnectBanner = document.getElementById('reconnect-banner');
     const roBadge = document.getElementById('session-ro-badge');
     const wsName = document.getElementById('session-ws-name');
     const btnRo = document.getElementById('btn-ro');
@@ -383,6 +474,12 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
       vscode.postMessage({ type: 'stopSession' });
     });
 
+    document.getElementById('btn-share-sel').addEventListener('click', () => {
+      const note = chatInput.value.trim();
+      vscode.postMessage({ type: 'shareSelection', payload: note });
+      chatInput.value = '';
+    });
+
     document.getElementById('chat-form').addEventListener('submit', (e) => {
       e.preventDefault();
       const text = chatInput.value.trim();
@@ -395,8 +492,52 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
       return String(s)
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
     }
+
+    function formatTime(ts) {
+      if (!ts) return '';
+      const d = new Date(ts);
+      const hh = String(d.getHours()).padStart(2, '0');
+      const mm = String(d.getMinutes()).padStart(2, '0');
+      return hh + ':' + mm;
+    }
+
+    function renderChatText(text) {
+      const escaped = escapeHtml(text);
+      const re = /([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]{1,10}):(\d+)(?:-(\d+))?/g;
+      return escaped.replace(re, (match, filePath, startLine, endLine) => {
+        const end = endLine || startLine;
+        return (
+          '<span class="file-link" data-path="' +
+          filePath.replace(/\\/g, '/') +
+          '" data-start="' +
+          startLine +
+          '" data-end="' +
+          end +
+          '">' +
+          match +
+          '</span>'
+        );
+      });
+    }
+
+    chatList.addEventListener('click', (e) => {
+      const target = e.target;
+      if (!(target instanceof Element)) return;
+      const el = target.closest('.file-link, .code-ref');
+      if (!el) return;
+      const p = el.getAttribute('data-path');
+      const s = Number(el.getAttribute('data-start') || '1');
+      const end = Number(el.getAttribute('data-end') || String(s));
+      if (p) {
+        vscode.postMessage({
+          type: 'openCodeRef',
+          payload: JSON.stringify({ path: p, startLine: s, endLine: end }),
+        });
+      }
+    });
 
     window.addEventListener('message', (event) => {
       const msg = event.data;
@@ -422,6 +563,28 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
       roBadge.textContent = st.readOnly ? 'Read-Only' : 'Read-Write';
       btnRo.textContent = st.readOnly ? 'Switch to Read-Write' : 'Switch to Read-Only';
       wsName.textContent = 'Workspace: ' + (st.workspaceName || 'Session');
+
+      if (st.reconnecting) {
+        reconnectBanner.classList.remove('hidden');
+        reconnectBanner.textContent =
+          'Connection lost. Reconnecting (attempt ' +
+          st.reconnecting.attempt +
+          '/' +
+          st.reconnecting.maxAttempts +
+          ')...';
+      } else {
+        reconnectBanner.classList.add('hidden');
+      }
+
+      if (st.mode === 'guest' && st.latencyMs !== null && !st.reconnecting) {
+        latencyBadge.classList.remove('hidden', 'good', 'warn', 'bad');
+        latencyBadge.textContent = st.latencyMs + ' ms';
+        if (st.latencyMs < 80) latencyBadge.classList.add('good');
+        else if (st.latencyMs < 200) latencyBadge.classList.add('warn');
+        else latencyBadge.classList.add('bad');
+      } else {
+        latencyBadge.classList.add('hidden');
+      }
 
       if (!st.freeHandAllowed) {
         freeHandBtn.disabled = true;
@@ -460,11 +623,15 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
 
         const left = document.createElement('div');
         left.className = 'p-info';
+        const latencySuffix =
+          !p.isHost && typeof p.latencyMs === 'number'
+            ? ' • ' + p.latencyMs + ' ms'
+            : '';
         left.innerHTML =
           '<span class="dot" style="background:' + escapeHtml(p.color) + '"></span>' +
           '<div style="min-width:0;">' +
             '<div class="p-name">' + escapeHtml(p.name) + (p.isHost ? ' (Host)' : '') + (isSelf ? ' (You)' : '') + '</div>' +
-            '<div class="p-file">' + escapeHtml(p.activeFile || 'Idle') + '</div>' +
+            '<div class="p-file">' + escapeHtml((p.activeFile || 'Idle') + latencySuffix) + '</div>' +
           '</div>';
 
         row.appendChild(left);
@@ -505,13 +672,46 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
       } else {
         chatList.innerHTML = '';
         for (const c of st.chat) {
+          if (c.kind === 'system') {
+            const sys = document.createElement('div');
+            sys.className = 'chat-system';
+            sys.textContent = c.text + (c.timestamp ? ' · ' + formatTime(c.timestamp) : '');
+            chatList.appendChild(sys);
+            continue;
+          }
+
           const div = document.createElement('div');
           div.className = 'chat-msg';
-          div.innerHTML =
-            '<span class="chat-sender" style="color:' + escapeHtml(c.color) + '">' +
-            escapeHtml(c.senderName) +
-            '</span>' +
-            '<span>' + escapeHtml(c.text) + '</span>';
+          let html =
+            '<div class="chat-header">' +
+              '<span class="chat-sender" style="color:' + escapeHtml(c.color) + '">' +
+              escapeHtml(c.senderName) +
+              '</span>' +
+              '<span class="chat-time">' + escapeHtml(formatTime(c.timestamp)) + '</span>' +
+            '</div>';
+
+          if (c.text) {
+            html += '<div>' + renderChatText(c.text) + '</div>';
+          }
+
+          if (c.codeRef) {
+            const loc =
+              c.codeRef.path +
+              ':' +
+              c.codeRef.startLine +
+              (c.codeRef.endLine > c.codeRef.startLine ? '-' + c.codeRef.endLine : '');
+            html +=
+              '<div class="code-ref" data-path="' + escapeHtml(c.codeRef.path) +
+              '" data-start="' + escapeHtml(c.codeRef.startLine) +
+              '" data-end="' + escapeHtml(c.codeRef.endLine) + '">' +
+                '<div class="code-ref-loc">' + escapeHtml(loc) + '</div>' +
+                (c.codeRef.snippet
+                  ? '<pre class="code-ref-snippet">' + escapeHtml(c.codeRef.snippet) + '</pre>'
+                  : '') +
+              '</div>';
+          }
+
+          div.innerHTML = html;
           chatList.appendChild(div);
         }
         chatList.scrollTop = chatList.scrollHeight;

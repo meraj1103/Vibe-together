@@ -2,6 +2,7 @@ import * as crypto from 'crypto';
 import { WebSocket } from 'ws';
 import {
   ChatMessage,
+  CodeRef,
   FsOp,
   FsStatResult,
   Participant,
@@ -9,6 +10,8 @@ import {
   SelectionRange,
   TextEditOp,
 } from './protocol';
+
+const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 15000, 15000];
 
 export interface GuestClientCallbacks {
   onConnected: (info: {
@@ -19,6 +22,15 @@ export interface GuestClientCallbacks {
     participants: Participant[];
   }) => void;
   onDisconnected: (reason: string) => void;
+  onReconnecting?: (attempt: number, maxAttempts: number, delayMs: number) => void;
+  onReconnected?: (info: {
+    participantId: string;
+    sessionId: string;
+    workspaceName: string;
+    readOnly: boolean;
+    participants: Participant[];
+  }) => void;
+  onLatencyChanged?: (latencyMs: number) => void;
   onParticipantsChanged: (participants: Participant[]) => void;
   onReadOnlyChanged: (readOnly: boolean) => void;
   onFsEvents: (changes: Array<{ type: number; path: string }>) => void;
@@ -40,25 +52,42 @@ export class GuestClient {
   private pendingFs = new Map<string, PendingFsRequest>();
   private docVersions = new Map<string, number>();
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private reconnectAttempt = 0;
+  private manualDisconnect = false;
+  private hasConnectedOnce = false;
+  private lastInviteUrl = '';
+  private lastDisplayName = '';
+  private lastColor?: string;
 
   public participantId = '';
   public sessionId = '';
   public workspaceName = '';
   public readOnly = false;
   public participants: Participant[] = [];
+  public latencyMs: number | null = null;
 
   constructor(private readonly callbacks: GuestClientCallbacks) {}
 
   public async connect(
     inviteUrl: string,
     displayName: string,
-    color?: string
+    color?: string,
+    isReconnect = false
   ): Promise<void> {
     const parsed = parseInviteUrl(inviteUrl);
     if (!parsed) {
       throw new Error(
         'Invalid invite link. Expected format: ws://host:port?token=...'
       );
+    }
+
+    this.lastInviteUrl = inviteUrl;
+    this.lastDisplayName = displayName;
+    this.lastColor = color;
+    if (!isReconnect) {
+      this.manualDisconnect = false;
+      this.reconnectAttempt = 0;
     }
 
     return new Promise((resolve, reject) => {
@@ -76,7 +105,7 @@ export class GuestClient {
 
         this.heartbeatTimer = setInterval(() => {
           this.send({ type: 'ping', ts: Date.now() });
-        }, 25000);
+        }, 10000);
       });
 
       ws.on('message', (raw) => {
@@ -88,22 +117,31 @@ export class GuestClient {
         }
 
         if (msg.type === 'welcome') {
+          const wasReconnect = this.hasConnectedOnce;
+          this.hasConnectedOnce = true;
+          this.reconnectAttempt = 0;
           this.participantId = msg.participantId;
           this.sessionId = msg.sessionId;
           this.workspaceName = msg.workspaceName;
           this.readOnly = msg.readOnly;
           this.participants = msg.participants;
+          this.send({ type: 'ping', ts: Date.now() });
           if (!settled) {
             settled = true;
             resolve();
           }
-          this.callbacks.onConnected({
+          const info = {
             participantId: msg.participantId,
             sessionId: msg.sessionId,
             workspaceName: msg.workspaceName,
             readOnly: msg.readOnly,
             participants: msg.participants,
-          });
+          };
+          if (wasReconnect && this.callbacks.onReconnected) {
+            this.callbacks.onReconnected(info);
+          } else {
+            this.callbacks.onConnected(info);
+          }
           return;
         }
 
@@ -125,11 +163,13 @@ export class GuestClient {
       });
 
       ws.on('close', (_code, reason) => {
-        this.cleanup();
+        this.cleanupSocket();
         const reasonText = reason?.toString() || 'Connection closed';
         if (!settled) {
           settled = true;
           reject(new Error(reasonText));
+        } else if (this.hasConnectedOnce && !this.manualDisconnect) {
+          this.scheduleReconnect(reasonText);
         } else {
           this.callbacks.onDisconnected(reasonText);
         }
@@ -137,14 +177,50 @@ export class GuestClient {
     });
   }
 
+  private scheduleReconnect(reasonText: string): void {
+    if (this.manualDisconnect) return;
+    const maxAttempts = RECONNECT_DELAYS_MS.length;
+    if (this.reconnectAttempt >= maxAttempts) {
+      this.callbacks.onDisconnected(
+        `${reasonText} (failed to reconnect after ${maxAttempts} attempts)`
+      );
+      return;
+    }
+    const delayMs = RECONNECT_DELAYS_MS[this.reconnectAttempt];
+    this.reconnectAttempt += 1;
+    this.callbacks.onLog(
+      `Connection lost (${reasonText}). Reconnecting in ${Math.round(delayMs / 1000)}s (attempt ${this.reconnectAttempt}/${maxAttempts})...`
+    );
+    this.callbacks.onReconnecting?.(this.reconnectAttempt, maxAttempts, delayMs);
+
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.manualDisconnect) return;
+      void this.connect(
+        this.lastInviteUrl,
+        this.lastDisplayName,
+        this.lastColor,
+        true
+      ).catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.scheduleReconnect(msg);
+      });
+    }, delayMs);
+  }
+
   public disconnect(): void {
+    this.manualDisconnect = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (this.ws) {
       this.ws.close(1000, 'Guest left session');
     }
-    this.cleanup();
+    this.cleanupSocket();
   }
 
-  private cleanup(): void {
+  private cleanupSocket(): void {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
@@ -256,7 +332,7 @@ export class GuestClient {
     });
   }
 
-  public sendChat(text: string): void {
+  public sendChat(text: string, codeRef?: CodeRef): void {
     const me = this.participants.find((p) => p.id === this.participantId);
     this.send({
       type: 'chat',
@@ -266,6 +342,8 @@ export class GuestClient {
       color: me?.color || '#61AFEF',
       text,
       timestamp: Date.now(),
+      kind: 'chat',
+      ...(codeRef ? { codeRef } : {}),
     });
   }
 
@@ -273,6 +351,13 @@ export class GuestClient {
     switch (msg.type) {
       case 'ping':
         this.send({ type: 'pong', ts: msg.ts });
+        break;
+
+      case 'pong':
+        if (typeof msg.ts === 'number') {
+          this.latencyMs = Math.max(0, Date.now() - msg.ts);
+          this.callbacks.onLatencyChanged?.(this.latencyMs);
+        }
         break;
 
       case 'fs_res': {
@@ -300,6 +385,7 @@ export class GuestClient {
         break;
 
       case 'kick':
+        this.manualDisconnect = true;
         this.callbacks.onLog(msg.reason || 'You were removed by the host');
         this.disconnect();
         break;
@@ -345,6 +431,8 @@ export class GuestClient {
           color: msg.color,
           text: msg.text,
           timestamp: msg.timestamp,
+          kind: msg.kind,
+          codeRef: msg.codeRef,
         });
         break;
     }

@@ -9,7 +9,7 @@ import {
 import { EditorSyncManager } from './editorSync';
 import { CursorManager } from './cursorManager';
 import { SidebarViewProvider } from './sidebarView';
-import { ChatMessage, Participant } from './protocol';
+import { ChatMessage, CodeRef, Participant } from './protocol';
 
 let hostServer: HostServer | null = null;
 let guestClient: GuestClient | null = null;
@@ -114,6 +114,12 @@ export function activate(context: vscode.ExtensionContext): void {
           else if (guestClient) guestClient.sendChat(action.payload);
         }
         break;
+      case 'shareSelection':
+        void shareSelectionToChat(action.payload);
+        break;
+      case 'openCodeRef':
+        void openCodeRef(action.payload);
+        break;
     }
   });
 
@@ -158,7 +164,8 @@ export function activate(context: vscode.ExtensionContext): void {
 
   function updateStatusBar(
     mode: 'idle' | 'host' | 'guest',
-    count: number
+    count: number,
+    opts?: { latencyMs?: number | null; reconnecting?: boolean }
   ): void {
     if (mode === 'idle') {
       statusBar.text = '$(broadcast) VibeTogether';
@@ -166,9 +173,82 @@ export function activate(context: vscode.ExtensionContext): void {
     } else if (mode === 'host') {
       statusBar.text = `$(radio-tower) Hosting (${count})`;
       statusBar.tooltip = 'VibeTogether Host Session active (no time limit)';
+    } else if (opts?.reconnecting) {
+      statusBar.text = '$(sync~spin) Reconnecting...';
+      statusBar.tooltip = 'VibeTogether lost connection and is reconnecting...';
     } else {
-      statusBar.text = `$(plug) Connected (${count})`;
-      statusBar.tooltip = 'VibeTogether Guest Session active (no time limit)';
+      const rtt =
+        typeof opts?.latencyMs === 'number' ? ` · ${opts.latencyMs}ms` : '';
+      statusBar.text = `$(plug) Connected (${count})${rtt}`;
+      statusBar.tooltip = `VibeTogether Guest Session active${rtt} (no time limit)`;
+    }
+  }
+
+  async function shareSelectionToChat(note?: string): Promise<void> {
+    if (!hostServer && !guestClient) {
+      vscode.window.showWarningMessage(
+        'Start or join a VibeTogether session before sharing code.'
+      );
+      return;
+    }
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) {
+      vscode.window.showWarningMessage('Open a file to share a code selection.');
+      return;
+    }
+    const relPath = editorSync.toRelPath(editor.document.uri);
+    if (!relPath) {
+      vscode.window.showWarningMessage(
+        'Active file is outside the shared VibeTogether workspace.'
+      );
+      return;
+    }
+
+    const sel = editor.selection;
+    const startLine = sel.start.line + 1;
+    const endLine = sel.isEmpty ? startLine : sel.end.line + 1;
+    const rawText = sel.isEmpty
+      ? editor.document.lineAt(sel.start.line).text
+      : editor.document.getText(sel);
+    const snippetLines = rawText.split(/\r?\n/).slice(0, 6);
+    const snippet = snippetLines.join('\n').slice(0, 300);
+
+    const codeRef: CodeRef = {
+      path: relPath,
+      startLine,
+      endLine,
+      snippet,
+    };
+    const text = note?.trim() || '';
+    if (hostServer) hostServer.sendHostChat(text, codeRef);
+    else if (guestClient) guestClient.sendChat(text, codeRef);
+  }
+
+  async function openCodeRef(payload?: string): Promise<void> {
+    if (!payload) return;
+    try {
+      const ref = JSON.parse(payload) as {
+        path: string;
+        startLine: number;
+        endLine?: number;
+      };
+      if (!ref.path) return;
+      const uri = editorSync.toUri(ref.path);
+      const doc = await vscode.workspace.openTextDocument(uri);
+      const editor = await vscode.window.showTextDocument(doc, {
+        preview: true,
+      });
+      const startIdx = Math.max(0, (ref.startLine || 1) - 1);
+      const endIdx = Math.max(startIdx, (ref.endLine || ref.startLine || 1) - 1);
+      const clampedStart = Math.min(startIdx, Math.max(0, doc.lineCount - 1));
+      const clampedEnd = Math.min(endIdx, Math.max(0, doc.lineCount - 1));
+      const startPos = new vscode.Position(clampedStart, 0);
+      const endPos = doc.lineAt(clampedEnd).range.end;
+      const range = new vscode.Range(startPos, endPos);
+      editor.selection = new vscode.Selection(startPos, startPos);
+      editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
+    } catch {
+      vscode.window.showWarningMessage('Could not open the referenced file.');
     }
   }
 
@@ -272,6 +352,8 @@ export function activate(context: vscode.ExtensionContext): void {
         followingId: null,
         freeHandAllowed: true,
         liveKeystrokeSync: editorSync.isLiveKeystrokeSync(),
+        latencyMs: null,
+        reconnecting: null,
         participants: server.getParticipants(),
         chat: [],
       });
@@ -343,14 +425,47 @@ export function activate(context: vscode.ExtensionContext): void {
           followingId: null,
           freeHandAllowed: cursorManager.isFreeHandAllowed(),
           liveKeystrokeSync: editorSync.isLiveKeystrokeSync(),
+          latencyMs: client.latencyMs,
+          reconnecting: null,
           participants: info.participants,
           chat: [],
         });
 
-        updateStatusBar('guest', info.participants.length);
+        updateStatusBar('guest', info.participants.length, {
+          latencyMs: client.latencyMs,
+        });
         vscode.window.showInformationMessage(
           `Joined VibeTogether workspace "${info.workspaceName}"!`
         );
+      },
+      onReconnecting: (attempt, maxAttempts) => {
+        sidebar.updateState({ reconnecting: { attempt, maxAttempts } });
+        updateStatusBar('guest', client.participants.length, {
+          reconnecting: true,
+        });
+      },
+      onReconnected: (info) => {
+        cursorManager.setParticipants(info.participants, info.participantId);
+        sidebar.updateState({
+          readOnly: info.readOnly,
+          selfId: info.participantId,
+          reconnecting: null,
+          participants: info.participants,
+        });
+        updateStatusBar('guest', info.participants.length, {
+          latencyMs: client.latencyMs,
+        });
+        // Re-sync currently active document if it belongs to pairfs
+        const activeEditor = vscode.window.activeTextEditor;
+        if (activeEditor) {
+          const relPath = editorSync.toRelPath(activeEditor.document.uri);
+          if (relPath) client.openDoc(relPath);
+        }
+        vscode.window.showInformationMessage('Reconnected to VibeTogether session!');
+      },
+      onLatencyChanged: (latencyMs) => {
+        sidebar.updateState({ latencyMs });
+        updateStatusBar('guest', client.participants.length, { latencyMs });
       },
       onDisconnected: (reason) => {
         cleanupSession();
@@ -360,7 +475,9 @@ export function activate(context: vscode.ExtensionContext): void {
       },
       onParticipantsChanged: (participants) => {
         cursorManager.setParticipants(participants, client.participantId);
-        updateStatusBar('guest', participants.length);
+        updateStatusBar('guest', participants.length, {
+          latencyMs: client.latencyMs,
+        });
         sidebar.updateState({
           participants,
           freeHandAllowed: cursorManager.isFreeHandAllowed(),
@@ -431,6 +548,8 @@ export function activate(context: vscode.ExtensionContext): void {
       inviteLan: undefined,
       selfId: undefined,
       followingId: null,
+      latencyMs: null,
+      reconnecting: null,
       participants: [],
       chat: [],
     });
@@ -475,6 +594,9 @@ export function activate(context: vscode.ExtensionContext): void {
           sidebar.updateState({ followingId });
         }
       }
+    ),
+    vscode.commands.registerCommand('vibetogether.shareSelection', () =>
+      shareSelectionToChat()
     )
   );
 }

@@ -6,6 +6,7 @@ import * as crypto from 'crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
   ChatMessage,
+  CodeRef,
   PARTICIPANT_COLORS,
   Participant,
   ProtocolMessage,
@@ -95,7 +96,7 @@ export class HostServer {
 
         this.heartbeatTimer = setInterval(() => {
           this.broadcast({ type: 'ping', ts: Date.now() });
-        }, 25000);
+        }, 10000);
 
         this.callbacks.onLog(`Host server started on port ${this.port}`);
         this.callbacks.onParticipantsChanged(this.getParticipants());
@@ -152,7 +153,9 @@ export class HostServer {
   public setReadOnly(readOnly: boolean): void {
     this.readOnly = readOnly;
     this.broadcast({ type: 'set_readonly', readOnly });
-    this.callbacks.onLog(`Guest mode set to ${readOnly ? 'Read-Only' : 'Read-Write'}`);
+    const label = readOnly ? 'Read-Only' : 'Read-Write';
+    this.emitSystemNotice(`Host switched session to ${label}`);
+    this.callbacks.onLog(`Guest mode set to ${label}`);
   }
 
   public setParticipantFreeHand(participantId: string, canFreeHand: boolean): void {
@@ -175,13 +178,28 @@ export class HostServer {
         ws.close(4001, 'Kicked by host');
         this.clients.delete(ws);
         this.broadcastParticipants();
+        this.emitSystemNotice(`${p.name} was removed by the host`);
         this.callbacks.onLog(`Removed ${p.name}`);
         break;
       }
     }
   }
 
-  public sendHostChat(text: string): void {
+  public emitSystemNotice(text: string): void {
+    const msg: ChatMessage = {
+      id: crypto.randomBytes(6).toString('hex'),
+      senderId: 'system',
+      senderName: 'System',
+      color: '#888888',
+      text,
+      timestamp: Date.now(),
+      kind: 'system',
+    };
+    this.callbacks.onChatMessage(msg);
+    this.broadcast({ type: 'chat', ...msg });
+  }
+
+  public sendHostChat(text: string, codeRef?: CodeRef): void {
     const msg: ChatMessage = {
       id: crypto.randomBytes(6).toString('hex'),
       senderId: this.hostParticipant.id,
@@ -189,6 +207,8 @@ export class HostServer {
       color: this.hostParticipant.color,
       text,
       timestamp: Date.now(),
+      kind: 'chat',
+      ...(codeRef ? { codeRef } : {}),
     };
     this.callbacks.onChatMessage(msg);
     this.broadcast({ type: 'chat', ...msg });
@@ -300,7 +320,9 @@ export class HostServer {
           participants: this.getParticipants(),
         });
 
+        this.send(ws, { type: 'ping', ts: Date.now() });
         this.broadcastParticipants();
+        this.emitSystemNotice(`${participant.name} joined the session`);
         this.callbacks.onLog(`${participant.name} joined the session`);
         return;
       }
@@ -318,6 +340,7 @@ export class HostServer {
         this.clients.delete(ws);
         this.broadcastParticipants();
         this.callbacks.onRemoteCursor(participant.id, null, []);
+        this.emitSystemNotice(`${participant.name} left the session`);
         this.callbacks.onLog(`${participant.name} left the session`);
       }
     });
@@ -333,8 +356,17 @@ export class HostServer {
         this.send(ws, { type: 'pong', ts: msg.ts });
         break;
 
-      case 'pong':
+      case 'pong': {
+        if (typeof msg.ts === 'number') {
+          const rtt = Math.max(0, Date.now() - msg.ts);
+          const prev = participant.latencyMs;
+          participant.latencyMs = rtt;
+          if (prev === undefined || Math.abs(rtt - prev) >= 5) {
+            this.broadcastParticipants();
+          }
+        }
         break;
+      }
 
       case 'fs_req':
         await this.handleFsReq(ws, msg);
@@ -448,6 +480,20 @@ export class HostServer {
       }
 
       case 'chat': {
+        const sanitizedRef =
+          msg.codeRef &&
+          typeof msg.codeRef.path === 'string' &&
+          typeof msg.codeRef.startLine === 'number' &&
+          typeof msg.codeRef.endLine === 'number'
+            ? {
+                path: msg.codeRef.path,
+                startLine: Math.max(1, Math.floor(msg.codeRef.startLine)),
+                endLine: Math.max(1, Math.floor(msg.codeRef.endLine)),
+                ...(typeof msg.codeRef.snippet === 'string'
+                  ? { snippet: msg.codeRef.snippet.slice(0, 400) }
+                  : {}),
+              }
+            : undefined;
         const chatMsg: ChatMessage = {
           id: msg.id || crypto.randomBytes(6).toString('hex'),
           senderId: participant.id,
@@ -455,6 +501,8 @@ export class HostServer {
           color: participant.color,
           text: msg.text,
           timestamp: Date.now(),
+          kind: 'chat',
+          ...(sanitizedRef ? { codeRef: sanitizedRef } : {}),
         };
         this.callbacks.onChatMessage(chatMsg);
         this.broadcast({ type: 'chat', ...chatMsg });
