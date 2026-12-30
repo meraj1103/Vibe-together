@@ -4499,6 +4499,7 @@ var HostServer = class {
 
 // src/guestClient.ts
 var crypto2 = __toESM(require("crypto"));
+var dns = __toESM(require("dns"));
 var RECONNECT_DELAYS_MS = [1e3, 2e3, 4e3, 8e3, 15e3, 15e3];
 var GuestClient = class {
   constructor(callbacks) {
@@ -4541,7 +4542,9 @@ var GuestClient = class {
     }
     return new Promise((resolve2, reject) => {
       let settled = false;
-      const ws = new import_websocket.default(parsed.wsUrl);
+      const ws = new import_websocket.default(parsed.wsUrl, {
+        lookup: resilientLookup
+      });
       this.ws = ws;
       ws.on("open", () => {
         this.send({
@@ -4612,7 +4615,7 @@ var GuestClient = class {
           reject(new Error(reasonText));
         } else if (this.hasConnectedOnce && !this.manualDisconnect) {
           this.scheduleReconnect(reasonText);
-        } else {
+        } else if (this.hasConnectedOnce) {
           this.callbacks.onDisconnected(reasonText);
         }
       });
@@ -4850,6 +4853,35 @@ var GuestClient = class {
     }
   }
 };
+function resilientLookup(hostname, options, callback) {
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(hostname)) {
+    if (options.all) callback(null, [{ address: hostname, family: 4 }]);
+    else callback(null, hostname, 4);
+    return;
+  }
+  dns.lookup(hostname, { ...options, family: 4 }, (err4, addr4, fam4) => {
+    if (!err4 && addr4) {
+      callback(null, addr4, fam4);
+      return;
+    }
+    const resolver = new dns.Resolver();
+    resolver.setServers(["1.1.1.1", "8.8.8.8"]);
+    resolver.resolve4(hostname, (rErr, addresses) => {
+      if (!rErr && addresses && addresses.length > 0) {
+        if (options.all) {
+          callback(
+            null,
+            addresses.map((address) => ({ address, family: 4 }))
+          );
+        } else {
+          callback(null, addresses[0], 4);
+        }
+        return;
+      }
+      dns.lookup(hostname, options, callback);
+    });
+  });
+}
 function parseInviteUrl(raw) {
   const trimmed = raw.trim();
   if (!trimmed) return null;

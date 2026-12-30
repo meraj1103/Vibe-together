@@ -1,4 +1,5 @@
 import * as crypto from 'crypto';
+import * as dns from 'dns';
 import { WebSocket } from 'ws';
 import {
   ChatMessage,
@@ -99,7 +100,9 @@ export class GuestClient {
 
     return new Promise((resolve, reject) => {
       let settled = false;
-      const ws = new WebSocket(parsed.wsUrl);
+      const ws = new WebSocket(parsed.wsUrl, {
+        lookup: resilientLookup,
+      });
       this.ws = ws;
 
       ws.on('open', () => {
@@ -178,7 +181,7 @@ export class GuestClient {
           reject(new Error(reasonText));
         } else if (this.hasConnectedOnce && !this.manualDisconnect) {
           this.scheduleReconnect(reasonText);
-        } else {
+        } else if (this.hasConnectedOnce) {
           this.callbacks.onDisconnected(reasonText);
         }
       });
@@ -455,6 +458,51 @@ export class GuestClient {
       this.ws.send(JSON.stringify(msg));
     }
   }
+}
+
+export function resilientLookup(
+  hostname: string,
+  options: dns.LookupOptions,
+  callback: (
+    err: NodeJS.ErrnoException | null,
+    address: string | dns.LookupAddress[],
+    family?: number
+  ) => void
+): void {
+  // Fast path: IP literals
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(hostname)) {
+    if (options.all) callback(null, [{ address: hostname, family: 4 }]);
+    else callback(null, hostname, 4);
+    return;
+  }
+
+  // First try system DNS preferring IPv4 (avoids IPv6-only hotspot failures)
+  dns.lookup(hostname, { ...options, family: 4 }, (err4, addr4, fam4) => {
+    if (!err4 && addr4) {
+      callback(null, addr4, fam4);
+      return;
+    }
+
+    // Fallback: public DNS (Cloudflare 1.1.1.1 & Google 8.8.8.8) for *.trycloudflare.com etc.
+    const resolver = new dns.Resolver();
+    resolver.setServers(['1.1.1.1', '8.8.8.8']);
+    resolver.resolve4(hostname, (rErr, addresses) => {
+      if (!rErr && addresses && addresses.length > 0) {
+        if (options.all) {
+          callback(
+            null,
+            addresses.map((address) => ({ address, family: 4 }))
+          );
+        } else {
+          callback(null, addresses[0], 4);
+        }
+        return;
+      }
+
+      // Final fallback: default system lookup (IPv6 / hosts file / LAN mDNS)
+      dns.lookup(hostname, options, callback);
+    });
+  });
 }
 
 export function parseInviteUrl(
