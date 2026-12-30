@@ -2,7 +2,7 @@
   "name": "vibetogether",
   "displayName": "VibeTogether — Unlimited Live Coding",
   "description": "Zero-time-limit, peer-hosted live collaborative coding for Antigravity & VS Code. Share your workspace, edit in real time, see live cursors, follow teammates, and chat — no accounts or session limits.",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "publisher": "VibeTogether",
   "icon": "media/logo.png",
   "license": "MIT",
