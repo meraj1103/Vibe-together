@@ -216,10 +216,29 @@ export class TunnelManager {
 
       const child = spawn(
         bin,
-        ['tunnel', '--url', `http://127.0.0.1:${localPort}`, '--no-autoupdate'],
+        [
+          'tunnel',
+          '--url',
+          `http://127.0.0.1:${localPort}`,
+          '--protocol',
+          'http2',
+          '--no-autoupdate',
+        ],
         { windowsHide: true }
       );
       this.proc = child;
+
+      let candidateUrl: string | null = null;
+      let registered = false;
+
+      const tryResolve = () => {
+        if (!settled && candidateUrl && registered) {
+          settled = true;
+          clearTimeout(timer);
+          this.publicWsUrl = candidateUrl;
+          resolve(candidateUrl);
+        }
+      };
 
       const handleOutput = (chunk: Buffer) => {
         const text = chunk.toString('utf8');
@@ -227,11 +246,12 @@ export class TunnelManager {
         if (!settled) {
           const wsUrl = parseTunnelUrl(text);
           if (wsUrl) {
-            settled = true;
-            clearTimeout(timer);
-            this.publicWsUrl = wsUrl;
-            resolve(wsUrl);
+            candidateUrl = wsUrl;
           }
+          if (/Registered tunnel connection/i.test(text)) {
+            registered = true;
+          }
+          tryResolve();
         }
       };
 
