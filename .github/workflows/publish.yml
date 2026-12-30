@@ -22,7 +22,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Install dependencies
@@ -52,4 +52,4 @@ jobs:
           files: "vibetogether-${{ steps.pkg.outputs.version }}.vsix"
 
       - name: Publish to Open VSX (Trusted Publishing / OIDC)
-        run: npx --yes ovsx publish "vibetogether-${{ steps.pkg.outputs.version }}.vsix" --trusted-publishing
+        run: npx --yes ovsx@latest publish "vibetogether-${{ steps.pkg.outputs.version }}.vsix" --trusted-publishing --skip-duplicate
