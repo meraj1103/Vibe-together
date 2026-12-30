@@ -1,18 +1,18 @@
-name: Publish to Open VSX
+name: Release & Publish to Open VSX
 
 on:
-  release:
-    types:
-      - published
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   id-token: write
 
 jobs:
   publish:
-    name: Build, Test & Publish
+    name: Build, Test, Release & Publish
     runs-on: ubuntu-latest
 
     steps:
@@ -37,8 +37,19 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - name: Read version
+        id: pkg
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+
       - name: Package VSIX
-        run: npx @vscode/vsce package --no-dependencies --out vibetogether.vsix
+        run: npx @vscode/vsce package --no-dependencies --out "vibetogether-${{ steps.pkg.outputs.version }}.vsix"
+
+      - name: Create GitHub Release & attach VSIX
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: "vibetogether-${{ steps.pkg.outputs.version }}.vsix"
 
       - name: Publish to Open VSX (Trusted Publishing / OIDC)
-        run: npx --yes ovsx publish vibetogether.vsix --trusted-publishing
+        run: npx --yes ovsx publish "vibetogether-${{ steps.pkg.outputs.version }}.vsix" --trusted-publishing
