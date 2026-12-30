@@ -1,4 +1,5 @@
 import * as os from 'os';
+import * as path from 'path';
 import * as vscode from 'vscode';
 import { HostServer } from './hostServer';
 import { GuestClient } from './guestClient';
@@ -15,17 +16,23 @@ import {
   GuestCompanionView,
   checkCompanionOnline,
 } from './companionStore';
+import { TunnelManager } from './tunnelManager';
 
 let hostServer: HostServer | null = null;
 let guestClient: GuestClient | null = null;
 let hostWatcher: vscode.FileSystemWatcher | null = null;
 let presenceTimer: NodeJS.Timeout | null = null;
+let tunnelManager: TunnelManager | null = null;
+let publicInviteUrl: string | null = null;
 let statusBar: vscode.StatusBarItem;
 let chatHistory: ChatMessage[] = [];
 let activeHostRoot: string | null = null;
 
 export function activate(context: vscode.ExtensionContext): void {
   const companionStore = new CompanionStore(context.globalState);
+  tunnelManager = new TunnelManager(
+    path.join(context.globalStorageUri.fsPath, 'bin')
+  );
   const fsProvider = new PairFileSystemProvider();
   const editorSync = new EditorSyncManager();
   const cursorManager = new CursorManager(editorSync);
@@ -60,6 +67,74 @@ export function activate(context: vscode.ExtensionContext): void {
       });
     } finally {
       presenceCheckInFlight = false;
+    }
+  }
+
+  async function handleToggleTunnel(): Promise<void> {
+    if (!hostServer || !tunnelManager) {
+      vscode.window.showWarningMessage('Start hosting a session first.');
+      return;
+    }
+
+    if (publicInviteUrl) {
+      tunnelManager.stop();
+      publicInviteUrl = null;
+      sidebar.updateState({ publicInviteUrl: undefined, tunnelBusy: false });
+      vscode.window.showInformationMessage('Public internet tunnel stopped.');
+      return;
+    }
+
+    let bin = await tunnelManager.findBinary();
+    if (!bin) {
+      const choice = await vscode.window.showInformationMessage(
+        "To share outside your Wi-Fi, VibeTogether uses Cloudflare's free Quick Tunnel (no account required). Download it automatically once?",
+        { modal: true },
+        'Download Automatically'
+      );
+      if (choice !== 'Download Automatically') return;
+
+      try {
+        sidebar.updateState({ tunnelBusy: true });
+        await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: 'VibeTogether: Downloading Cloudflare Quick Tunnel...',
+            cancellable: false,
+          },
+          async () => {
+            bin = await tunnelManager!.downloadBinary();
+          }
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        sidebar.updateState({ tunnelBusy: false });
+        vscode.window.showErrorMessage(`Could not download tunnel helper: ${msg}`);
+        return;
+      }
+    }
+
+    sidebar.updateState({ tunnelBusy: true });
+    try {
+      const wsOrigin = await tunnelManager.start(
+        hostServer.port,
+        (line) => output.appendLine(`[Tunnel] ${line}`),
+        () => {
+          publicInviteUrl = null;
+          sidebar.updateState({ publicInviteUrl: undefined, tunnelBusy: false });
+          output.appendLine('[Tunnel] Exited unexpectedly.');
+        }
+      );
+      publicInviteUrl = `${wsOrigin}?token=${hostServer.token}`;
+      await vscode.env.clipboard.writeText(publicInviteUrl);
+      sidebar.updateState({ publicInviteUrl, tunnelBusy: false });
+      vscode.window.showInformationMessage(
+        'Public internet link copied! Teammates anywhere in the world can join.'
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      publicInviteUrl = null;
+      sidebar.updateState({ publicInviteUrl: undefined, tunnelBusy: false });
+      vscode.window.showErrorMessage(`Failed to start internet tunnel: ${msg}`);
     }
   }
 
@@ -114,6 +189,9 @@ export function activate(context: vscode.ExtensionContext): void {
         break;
       case 'toggleReadOnly':
         void vscode.commands.executeCommand('vibetogether.toggleReadOnly');
+        break;
+      case 'toggleTunnel':
+        void handleToggleTunnel();
         break;
       case 'followUser':
         if (action.payload) {
@@ -707,6 +785,10 @@ export function activate(context: vscode.ExtensionContext): void {
       hostServer.stop();
       hostServer = null;
     }
+    if (tunnelManager) {
+      tunnelManager.stop();
+    }
+    publicInviteUrl = null;
     activeHostRoot = null;
     if (guestClient) {
       guestClient.disconnect();
@@ -732,6 +814,8 @@ export function activate(context: vscode.ExtensionContext): void {
       readOnly: false,
       inviteLocal: undefined,
       inviteLan: undefined,
+      publicInviteUrl: undefined,
+      tunnelBusy: false,
       selfId: undefined,
       followingId: null,
       latencyMs: null,
@@ -758,9 +842,13 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
       const invites = hostServer.getInviteLinks();
-      const link = invites.lan[0] || invites.local;
+      const link = publicInviteUrl || invites.lan[0] || invites.local;
       await vscode.env.clipboard.writeText(link);
-      vscode.window.showInformationMessage('Invite link copied to clipboard!');
+      vscode.window.showInformationMessage(
+        publicInviteUrl
+          ? 'Public internet invite link copied!'
+          : 'Invite link copied to clipboard!'
+      );
     }),
     vscode.commands.registerCommand('vibetogether.toggleReadOnly', () => {
       if (!hostServer) {
@@ -822,6 +910,10 @@ export function deactivate(): void {
     clearInterval(presenceTimer);
     presenceTimer = null;
   }
+  if (tunnelManager) {
+    tunnelManager.stop();
+  }
+  publicInviteUrl = null;
   if (hostWatcher) {
     hostWatcher.dispose();
     hostWatcher = null;

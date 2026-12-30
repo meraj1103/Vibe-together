@@ -2291,7 +2291,7 @@ var require_websocket = __commonJS({
   "node_modules/ws/lib/websocket.js"(exports2, module2) {
     "use strict";
     var EventEmitter2 = require("events");
-    var https2 = require("https");
+    var https3 = require("https");
     var http3 = require("http");
     var net = require("net");
     var querystring = require("querystring");
@@ -2851,7 +2851,7 @@ var require_websocket = __commonJS({
       }
       const defaultPort = isSecure ? 443 : 80;
       const key = randomBytes3(16).toString("base64");
-      const request = isSecure ? https2.request : http3.request;
+      const request = isSecure ? https3.request : http3.request;
       const protocolSet = /* @__PURE__ */ new Set();
       let perMessageDeflate;
       opts.createConnection = opts.createConnection || (isSecure ? tlsConnect : netConnect);
@@ -3782,6 +3782,7 @@ __export(extension_exports, {
   deactivate: () => deactivate
 });
 module.exports = __toCommonJS(extension_exports);
+var path4 = __toESM(require("path"));
 var vscode4 = __toESM(require("vscode"));
 
 // src/hostServer.ts
@@ -5796,12 +5797,16 @@ var SidebarViewProvider = class {
       <div class="muted" id="session-ws-name"></div>
 
       <div id="invite-section" class="hidden" style="display: flex; flex-direction: column; gap: 6px;">
-        <span class="muted">Share this invite link (LAN / Tailscale / Tunnel):</span>
+        <div class="title-row">
+          <span id="invite-label" class="muted">Share this invite link (Same Wi-Fi / LAN):</span>
+          <span id="public-badge" class="badge hidden" style="background: rgba(115,201,145,0.2); color: #73c991;">Public \u2022 Internet</span>
+        </div>
         <div id="invite-text" class="invite-box"></div>
         <div class="row">
           <button id="btn-copy" class="secondary" style="flex: 1;">Copy Invite</button>
           <button id="btn-ro" class="secondary" style="flex: 1;">Switch to Read-Only</button>
         </div>
+        <button id="btn-tunnel" class="secondary">Share over Internet (Anywhere)</button>
       </div>
 
       <div class="row">
@@ -5845,7 +5850,10 @@ var SidebarViewProvider = class {
     const colorInput = document.getElementById('color-input');
     const joinInput = document.getElementById('join-input');
     const inviteSection = document.getElementById('invite-section');
+    const inviteLabel = document.getElementById('invite-label');
+    const publicBadge = document.getElementById('public-badge');
     const inviteText = document.getElementById('invite-text');
+    const btnTunnel = document.getElementById('btn-tunnel');
     const modeLabel = document.getElementById('session-mode-label');
     const latencyBadge = document.getElementById('latency-badge');
     const reconnectBanner = document.getElementById('reconnect-banner');
@@ -5898,6 +5906,10 @@ var SidebarViewProvider = class {
 
     document.getElementById('btn-ro').addEventListener('click', () => {
       vscode.postMessage({ type: 'toggleReadOnly' });
+    });
+
+    btnTunnel.addEventListener('click', () => {
+      vscode.postMessage({ type: 'toggleTunnel' });
     });
 
     freeHandBtn.addEventListener('click', () => {
@@ -6119,8 +6131,27 @@ var SidebarViewProvider = class {
 
       if (st.mode === 'host') {
         inviteSection.classList.remove('hidden');
-        const primary = (st.inviteLan && st.inviteLan[0]) || st.inviteLocal || '';
-        inviteText.textContent = primary;
+        if (st.publicInviteUrl) {
+          inviteLabel.textContent = 'Public link (works from anywhere):';
+          publicBadge.classList.remove('hidden');
+          inviteText.textContent = st.publicInviteUrl;
+          btnTunnel.disabled = false;
+          btnTunnel.textContent = 'Stop Internet Tunnel';
+        } else if (st.tunnelBusy) {
+          inviteLabel.textContent = 'Starting encrypted public tunnel...';
+          publicBadge.classList.add('hidden');
+          const primary = (st.inviteLan && st.inviteLan[0]) || st.inviteLocal || '';
+          inviteText.textContent = primary;
+          btnTunnel.disabled = true;
+          btnTunnel.textContent = 'Starting Tunnel...';
+        } else {
+          inviteLabel.textContent = 'Same Wi-Fi / LAN link (click below for anywhere):';
+          publicBadge.classList.add('hidden');
+          const primary = (st.inviteLan && st.inviteLan[0]) || st.inviteLocal || '';
+          inviteText.textContent = primary;
+          btnTunnel.disabled = false;
+          btnTunnel.textContent = 'Share over Internet (Anywhere)';
+        }
       } else {
         inviteSection.classList.add('hidden');
       }
@@ -6427,16 +6458,236 @@ async function checkCompanionOnline(companion, timeoutMs = 1500) {
   };
 }
 
+// src/tunnelManager.ts
+var import_child_process = require("child_process");
+var fs2 = __toESM(require("fs"));
+var https2 = __toESM(require("https"));
+var path3 = __toESM(require("path"));
+function getCloudflaredAssetInfo(platform = process.platform, arch = process.arch) {
+  const base = "https://github.com/cloudflare/cloudflared/releases/latest/download";
+  if (platform === "win32") {
+    const filename = arch === "ia32" ? "cloudflared-windows-386.exe" : "cloudflared-windows-amd64.exe";
+    return {
+      filename,
+      downloadUrl: `${base}/${filename}`,
+      isTarGz: false,
+      localBinaryName: "cloudflared.exe"
+    };
+  }
+  if (platform === "linux") {
+    const filename = arch === "arm64" ? "cloudflared-linux-arm64" : "cloudflared-linux-amd64";
+    return {
+      filename,
+      downloadUrl: `${base}/${filename}`,
+      isTarGz: false,
+      localBinaryName: "cloudflared"
+    };
+  }
+  if (platform === "darwin") {
+    const filename = arch === "arm64" ? "cloudflared-darwin-arm64.tgz" : "cloudflared-darwin-amd64.tgz";
+    return {
+      filename,
+      downloadUrl: `${base}/${filename}`,
+      isTarGz: true,
+      localBinaryName: "cloudflared"
+    };
+  }
+  return null;
+}
+function parseTunnelUrl(output) {
+  const match = output.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
+  if (!match) return null;
+  return match[0].replace(/^https:\/\//i, "wss://");
+}
+function checkBinaryWorks(cmd) {
+  return new Promise((resolve2) => {
+    (0, import_child_process.execFile)(cmd, ["--version"], { timeout: 5e3 }, (err) => {
+      resolve2(!err);
+    });
+  });
+}
+function downloadWithRedirects(url, destPath, redirectsLeft = 5) {
+  return new Promise((resolve2, reject) => {
+    if (redirectsLeft <= 0) {
+      reject(new Error("Too many redirects while downloading cloudflared."));
+      return;
+    }
+    const req = https2.get(
+      url,
+      { headers: { "User-Agent": "VibeTogether-Extension" } },
+      (res) => {
+        if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          res.resume();
+          const nextUrl = new URL(res.headers.location, url).toString();
+          downloadWithRedirects(nextUrl, destPath, redirectsLeft - 1).then(
+            resolve2,
+            reject
+          );
+          return;
+        }
+        if (res.statusCode !== 200) {
+          res.resume();
+          reject(
+            new Error(`Failed to download cloudflared (HTTP ${res.statusCode}).`)
+          );
+          return;
+        }
+        const file = fs2.createWriteStream(destPath);
+        res.pipe(file);
+        file.on("finish", () => {
+          file.close(() => resolve2());
+        });
+        file.on("error", (err) => {
+          file.close(() => {
+            fs2.unlink(destPath, () => {
+            });
+            reject(err);
+          });
+        });
+      }
+    );
+    req.on("error", (err) => {
+      fs2.unlink(destPath, () => {
+      });
+      reject(err);
+    });
+  });
+}
+function extractTarGz(archivePath, outDir) {
+  return new Promise((resolve2, reject) => {
+    (0, import_child_process.execFile)("tar", ["-xzf", archivePath, "-C", outDir], (err) => {
+      if (err) reject(err);
+      else resolve2();
+    });
+  });
+}
+var TunnelManager = class {
+  constructor(storageBinDir) {
+    this.storageBinDir = storageBinDir;
+  }
+  proc = null;
+  publicWsUrl = null;
+  async findBinary() {
+    const asset = getCloudflaredAssetInfo();
+    const localPath = asset ? path3.join(this.storageBinDir, asset.localBinaryName) : path3.join(
+      this.storageBinDir,
+      process.platform === "win32" ? "cloudflared.exe" : "cloudflared"
+    );
+    if (fs2.existsSync(localPath) && await checkBinaryWorks(localPath)) {
+      return localPath;
+    }
+    if (await checkBinaryWorks("cloudflared")) {
+      return "cloudflared";
+    }
+    return null;
+  }
+  async downloadBinary() {
+    const asset = getCloudflaredAssetInfo();
+    if (!asset) {
+      throw new Error(
+        `Automatic tunnel download is not supported on ${process.platform}/${process.arch}.`
+      );
+    }
+    await fs2.promises.mkdir(this.storageBinDir, { recursive: true });
+    const finalPath = path3.join(this.storageBinDir, asset.localBinaryName);
+    if (asset.isTarGz) {
+      const archivePath = path3.join(this.storageBinDir, asset.filename);
+      await downloadWithRedirects(asset.downloadUrl, archivePath);
+      await extractTarGz(archivePath, this.storageBinDir);
+      await fs2.promises.rm(archivePath, { force: true });
+    } else {
+      await downloadWithRedirects(asset.downloadUrl, finalPath);
+    }
+    if (process.platform !== "win32") {
+      await fs2.promises.chmod(finalPath, 493);
+    }
+    return finalPath;
+  }
+  async start(localPort, onLog, onExit, timeoutMs = 25e3) {
+    this.stop();
+    const bin = await this.findBinary();
+    if (!bin) {
+      throw new Error("CLOUDFLARED_NOT_FOUND");
+    }
+    return new Promise((resolve2, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          this.stop();
+          reject(new Error("Timed out waiting for public tunnel URL."));
+        }
+      }, timeoutMs);
+      const child = (0, import_child_process.spawn)(
+        bin,
+        ["tunnel", "--url", `http://127.0.0.1:${localPort}`, "--no-autoupdate"],
+        { windowsHide: true }
+      );
+      this.proc = child;
+      const handleOutput = (chunk) => {
+        const text = chunk.toString("utf8");
+        onLog?.(text.trim());
+        if (!settled) {
+          const wsUrl = parseTunnelUrl(text);
+          if (wsUrl) {
+            settled = true;
+            clearTimeout(timer);
+            this.publicWsUrl = wsUrl;
+            resolve2(wsUrl);
+          }
+        }
+      };
+      child.stdout?.on("data", handleOutput);
+      child.stderr?.on("data", handleOutput);
+      child.on("error", (err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          this.proc = null;
+          reject(err);
+        }
+      });
+      child.on("close", () => {
+        const wasActive = this.publicWsUrl !== null;
+        this.proc = null;
+        this.publicWsUrl = null;
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error("Tunnel process exited before providing a URL."));
+        } else if (wasActive) {
+          onExit?.();
+        }
+      });
+    });
+  }
+  stop() {
+    this.publicWsUrl = null;
+    if (this.proc) {
+      try {
+        this.proc.kill();
+      } catch {
+      }
+      this.proc = null;
+    }
+  }
+};
+
 // src/extension.ts
 var hostServer = null;
 var guestClient = null;
 var hostWatcher = null;
 var presenceTimer = null;
+var tunnelManager = null;
+var publicInviteUrl = null;
 var statusBar;
 var chatHistory = [];
 var activeHostRoot = null;
 function activate(context) {
   const companionStore = new CompanionStore(context.globalState);
+  tunnelManager = new TunnelManager(
+    path4.join(context.globalStorageUri.fsPath, "bin")
+  );
   const fsProvider = new PairFileSystemProvider();
   const editorSync = new EditorSyncManager();
   const cursorManager = new CursorManager(editorSync);
@@ -6466,6 +6717,69 @@ function activate(context) {
       });
     } finally {
       presenceCheckInFlight = false;
+    }
+  }
+  async function handleToggleTunnel() {
+    if (!hostServer || !tunnelManager) {
+      vscode4.window.showWarningMessage("Start hosting a session first.");
+      return;
+    }
+    if (publicInviteUrl) {
+      tunnelManager.stop();
+      publicInviteUrl = null;
+      sidebar.updateState({ publicInviteUrl: void 0, tunnelBusy: false });
+      vscode4.window.showInformationMessage("Public internet tunnel stopped.");
+      return;
+    }
+    let bin = await tunnelManager.findBinary();
+    if (!bin) {
+      const choice = await vscode4.window.showInformationMessage(
+        "To share outside your Wi-Fi, VibeTogether uses Cloudflare's free Quick Tunnel (no account required). Download it automatically once?",
+        { modal: true },
+        "Download Automatically"
+      );
+      if (choice !== "Download Automatically") return;
+      try {
+        sidebar.updateState({ tunnelBusy: true });
+        await vscode4.window.withProgress(
+          {
+            location: vscode4.ProgressLocation.Notification,
+            title: "VibeTogether: Downloading Cloudflare Quick Tunnel...",
+            cancellable: false
+          },
+          async () => {
+            bin = await tunnelManager.downloadBinary();
+          }
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        sidebar.updateState({ tunnelBusy: false });
+        vscode4.window.showErrorMessage(`Could not download tunnel helper: ${msg}`);
+        return;
+      }
+    }
+    sidebar.updateState({ tunnelBusy: true });
+    try {
+      const wsOrigin = await tunnelManager.start(
+        hostServer.port,
+        (line) => output.appendLine(`[Tunnel] ${line}`),
+        () => {
+          publicInviteUrl = null;
+          sidebar.updateState({ publicInviteUrl: void 0, tunnelBusy: false });
+          output.appendLine("[Tunnel] Exited unexpectedly.");
+        }
+      );
+      publicInviteUrl = `${wsOrigin}?token=${hostServer.token}`;
+      await vscode4.env.clipboard.writeText(publicInviteUrl);
+      sidebar.updateState({ publicInviteUrl, tunnelBusy: false });
+      vscode4.window.showInformationMessage(
+        "Public internet link copied! Teammates anywhere in the world can join."
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      publicInviteUrl = null;
+      sidebar.updateState({ publicInviteUrl: void 0, tunnelBusy: false });
+      vscode4.window.showErrorMessage(`Failed to start internet tunnel: ${msg}`);
     }
   }
   async function handleMakeCompanion(participantId) {
@@ -6515,6 +6829,9 @@ function activate(context) {
         break;
       case "toggleReadOnly":
         void vscode4.commands.executeCommand("vibetogether.toggleReadOnly");
+        break;
+      case "toggleTunnel":
+        void handleToggleTunnel();
         break;
       case "followUser":
         if (action.payload) {
@@ -7041,6 +7358,10 @@ function activate(context) {
       hostServer.stop();
       hostServer = null;
     }
+    if (tunnelManager) {
+      tunnelManager.stop();
+    }
+    publicInviteUrl = null;
     activeHostRoot = null;
     if (guestClient) {
       guestClient.disconnect();
@@ -7062,6 +7383,8 @@ function activate(context) {
       readOnly: false,
       inviteLocal: void 0,
       inviteLan: void 0,
+      publicInviteUrl: void 0,
+      tunnelBusy: false,
       selfId: void 0,
       followingId: null,
       latencyMs: null,
@@ -7089,9 +7412,11 @@ function activate(context) {
         return;
       }
       const invites = hostServer.getInviteLinks();
-      const link = invites.lan[0] || invites.local;
+      const link = publicInviteUrl || invites.lan[0] || invites.local;
       await vscode4.env.clipboard.writeText(link);
-      vscode4.window.showInformationMessage("Invite link copied to clipboard!");
+      vscode4.window.showInformationMessage(
+        publicInviteUrl ? "Public internet invite link copied!" : "Invite link copied to clipboard!"
+      );
     }),
     vscode4.commands.registerCommand("vibetogether.toggleReadOnly", () => {
       if (!hostServer) {
@@ -7147,6 +7472,10 @@ function deactivate() {
     clearInterval(presenceTimer);
     presenceTimer = null;
   }
+  if (tunnelManager) {
+    tunnelManager.stop();
+  }
+  publicInviteUrl = null;
   if (hostWatcher) {
     hostWatcher.dispose();
     hostWatcher = null;

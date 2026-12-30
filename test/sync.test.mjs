@@ -7,6 +7,7 @@ import { applyEditsToText, transformEdits } from '../dist-test/ot.js';
 import { HostServer } from '../dist-test/hostServer.js';
 import { GuestClient, parseInviteUrl } from '../dist-test/guestClient.js';
 import { CompanionStore, checkCompanionOnline } from '../dist-test/companionStore.js';
+import { getCloudflaredAssetInfo, parseTunnelUrl } from '../dist-test/tunnelManager.js';
 
 test('OT transforms concurrent edits to identical text', () => {
   const initial = 'hello world';
@@ -361,4 +362,21 @@ test('Companion Workspaces: invite, live status presence, offline detection, and
   guest2.disconnect();
   host2.stop();
   await fs.promises.rm(tmpDir, { recursive: true, force: true });
+});
+
+test('TunnelManager parses public trycloudflare URLs and resolves platform assets', () => {
+  const sampleLog = '2026-12-30T07:40:00Z INF |  https://warm-sky-1234.trycloudflare.com  |';
+  assert.equal(parseTunnelUrl(sampleLog), 'wss://warm-sky-1234.trycloudflare.com');
+  assert.equal(parseTunnelUrl('no url here'), null);
+
+  const win = getCloudflaredAssetInfo('win32', 'x64');
+  assert.equal(win?.localBinaryName, 'cloudflared.exe');
+  assert.equal(win?.isTarGz, false);
+
+  const mac = getCloudflaredAssetInfo('darwin', 'arm64');
+  assert.equal(mac?.filename, 'cloudflared-darwin-arm64.tgz');
+  assert.equal(mac?.isTarGz, true);
+
+  const linux = getCloudflaredAssetInfo('linux', 'x64');
+  assert.equal(linux?.filename, 'cloudflared-linux-amd64');
 });

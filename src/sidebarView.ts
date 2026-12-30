@@ -13,6 +13,8 @@ export interface SidebarState {
   readOnly: boolean;
   inviteLocal?: string;
   inviteLan?: string[];
+  publicInviteUrl?: string;
+  tunnelBusy?: boolean;
   port?: number;
   selfId?: string;
   followingId: string | null;
@@ -424,12 +426,16 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
       <div class="muted" id="session-ws-name"></div>
 
       <div id="invite-section" class="hidden" style="display: flex; flex-direction: column; gap: 6px;">
-        <span class="muted">Share this invite link (LAN / Tailscale / Tunnel):</span>
+        <div class="title-row">
+          <span id="invite-label" class="muted">Share this invite link (Same Wi-Fi / LAN):</span>
+          <span id="public-badge" class="badge hidden" style="background: rgba(115,201,145,0.2); color: #73c991;">Public • Internet</span>
+        </div>
         <div id="invite-text" class="invite-box"></div>
         <div class="row">
           <button id="btn-copy" class="secondary" style="flex: 1;">Copy Invite</button>
           <button id="btn-ro" class="secondary" style="flex: 1;">Switch to Read-Only</button>
         </div>
+        <button id="btn-tunnel" class="secondary">Share over Internet (Anywhere)</button>
       </div>
 
       <div class="row">
@@ -473,7 +479,10 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
     const colorInput = document.getElementById('color-input');
     const joinInput = document.getElementById('join-input');
     const inviteSection = document.getElementById('invite-section');
+    const inviteLabel = document.getElementById('invite-label');
+    const publicBadge = document.getElementById('public-badge');
     const inviteText = document.getElementById('invite-text');
+    const btnTunnel = document.getElementById('btn-tunnel');
     const modeLabel = document.getElementById('session-mode-label');
     const latencyBadge = document.getElementById('latency-badge');
     const reconnectBanner = document.getElementById('reconnect-banner');
@@ -526,6 +535,10 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
 
     document.getElementById('btn-ro').addEventListener('click', () => {
       vscode.postMessage({ type: 'toggleReadOnly' });
+    });
+
+    btnTunnel.addEventListener('click', () => {
+      vscode.postMessage({ type: 'toggleTunnel' });
     });
 
     freeHandBtn.addEventListener('click', () => {
@@ -747,8 +760,27 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
 
       if (st.mode === 'host') {
         inviteSection.classList.remove('hidden');
-        const primary = (st.inviteLan && st.inviteLan[0]) || st.inviteLocal || '';
-        inviteText.textContent = primary;
+        if (st.publicInviteUrl) {
+          inviteLabel.textContent = 'Public link (works from anywhere):';
+          publicBadge.classList.remove('hidden');
+          inviteText.textContent = st.publicInviteUrl;
+          btnTunnel.disabled = false;
+          btnTunnel.textContent = 'Stop Internet Tunnel';
+        } else if (st.tunnelBusy) {
+          inviteLabel.textContent = 'Starting encrypted public tunnel...';
+          publicBadge.classList.add('hidden');
+          const primary = (st.inviteLan && st.inviteLan[0]) || st.inviteLocal || '';
+          inviteText.textContent = primary;
+          btnTunnel.disabled = true;
+          btnTunnel.textContent = 'Starting Tunnel...';
+        } else {
+          inviteLabel.textContent = 'Same Wi-Fi / LAN link (click below for anywhere):';
+          publicBadge.classList.add('hidden');
+          const primary = (st.inviteLan && st.inviteLan[0]) || st.inviteLocal || '';
+          inviteText.textContent = primary;
+          btnTunnel.disabled = false;
+          btnTunnel.textContent = 'Share over Internet (Anywhere)';
+        }
       } else {
         inviteSection.classList.add('hidden');
       }
