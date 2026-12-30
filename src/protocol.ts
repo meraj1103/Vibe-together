@@ -18,6 +18,26 @@ export interface CodeRef {
   snippet?: string;
 }
 
+export interface CompanionInvite {
+  companionId: string;
+  sessionId: string;
+  workspaceName: string;
+  hostName: string;
+  hostColor: string;
+  wsUrls: string[];
+  token: string;
+  port: number;
+}
+
+export interface CompanionStatusPayload {
+  ok: true;
+  sessionId: string;
+  workspaceName: string;
+  hostName: string;
+  hostColor: string;
+  participants: number;
+}
+
 export interface Participant {
   id: string;
   name: string;
@@ -27,6 +47,8 @@ export interface Participant {
   activeFile: string | null;
   selections: SelectionRange[];
   latencyMs?: number;
+  companionId?: string;
+  isCompanion?: boolean;
 }
 
 export interface ChatMessage {
@@ -62,6 +84,7 @@ export type ProtocolMessage =
       token: string;
       name: string;
       color?: string;
+      companionId?: string;
     }
   | {
       type: 'welcome';
@@ -156,6 +179,10 @@ export type ProtocolMessage =
   | {
       type: 'pong';
       ts: number;
+    }
+  | {
+      type: 'companion_invite';
+      invite: CompanionInvite;
     };
 
 export const PARTICIPANT_COLORS = [

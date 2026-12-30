@@ -1,5 +1,9 @@
 import * as vscode from 'vscode';
 import { ChatMessage, Participant } from './protocol';
+import type {
+  GuestCompanionView,
+  HostCompanionWorkspace,
+} from './companionStore';
 
 export interface SidebarState {
   mode: 'idle' | 'host' | 'guest';
@@ -18,6 +22,8 @@ export interface SidebarState {
   reconnecting: { attempt: number; maxAttempts: number } | null;
   participants: Participant[];
   chat: ChatMessage[];
+  guestCompanions: GuestCompanionView[];
+  hostCompanions: HostCompanionWorkspace[];
 }
 
 export class SidebarViewProvider implements vscode.WebviewViewProvider {
@@ -37,6 +43,8 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
     reconnecting: null,
     participants: [],
     chat: [],
+    guestCompanions: [],
+    hostCompanions: [],
   };
 
   constructor(
@@ -325,32 +333,81 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
     border: 1px solid var(--vscode-inputValidation-warningBorder, #cca700);
     color: var(--vscode-foreground);
   }
+  .companion-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 0;
+    border-bottom: 1px solid var(--vscode-widget-border, rgba(128,128,128,0.12));
+  }
+  .companion-item:last-child { border-bottom: none; }
+  .status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--vscode-descriptionForeground);
+    opacity: 0.45;
+  }
+  .status-dot.online {
+    background: #73c991;
+    opacity: 1;
+    box-shadow: 0 0 0 2px rgba(115, 201, 145, 0.22);
+  }
+  .companion-tag {
+    font-size: 9.5px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: rgba(229, 192, 123, 0.18);
+    color: #e5c07b;
+    margin-left: 4px;
+  }
   .hidden { display: none !important; }
 </style>
 </head>
 <body>
-  <div id="idle-view" class="card">
-    <div class="title-row">
-      <span class="title">VibeTogether</span>
-      <span class="badge">No Time Limit</span>
-    </div>
-    <p class="muted">
-      Host your workspace directly from Antigravity or join a teammate's session. Peer-hosted, zero accounts, unlimited duration.
-    </p>
-    <div style="display: flex; flex-direction: column; gap: 6px;">
-      <label class="muted" for="name-input">Your Name &amp; Cursor Color</label>
-      <div class="row">
-        <input id="name-input" type="text" placeholder="Enter name" style="flex: 1;" />
-        <input id="color-input" type="color" value="#61AFEF" title="Choose your cursor color" style="width: 36px; height: 28px; padding: 2px; cursor: pointer;" />
+  <div id="idle-view" style="display: flex; flex-direction: column; gap: 12px;">
+    <div class="card">
+      <div class="title-row">
+        <span class="title">VibeTogether</span>
+        <span class="badge">No Time Limit</span>
+      </div>
+      <p class="muted">
+        Host your workspace directly from Antigravity or join a teammate's session. Peer-hosted, zero accounts, unlimited duration.
+      </p>
+      <div style="display: flex; flex-direction: column; gap: 6px;">
+        <label class="muted" for="name-input">Your Name &amp; Cursor Color</label>
+        <div class="row">
+          <input id="name-input" type="text" placeholder="Enter name" style="flex: 1;" />
+          <input id="color-input" type="color" value="#61AFEF" title="Choose your cursor color" style="width: 36px; height: 28px; padding: 2px; cursor: pointer;" />
+        </div>
+      </div>
+      <button id="btn-host">Start Hosting Session</button>
+      <div style="border-top: 1px solid var(--vscode-widget-border, rgba(128,128,128,0.2)); padding-top: 10px; display: flex; flex-direction: column; gap: 6px;">
+        <label class="muted" for="join-input">Have an invite link?</label>
+        <div class="row">
+          <input id="join-input" type="text" placeholder="ws://192.168.1.10:48231?token=..." />
+          <button id="btn-join" class="secondary">Join</button>
+        </div>
       </div>
     </div>
-    <button id="btn-host">Start Hosting Session</button>
-    <div style="border-top: 1px solid var(--vscode-widget-border, rgba(128,128,128,0.2)); padding-top: 10px; display: flex; flex-direction: column; gap: 6px;">
-      <label class="muted" for="join-input">Have an invite link?</label>
-      <div class="row">
-        <input id="join-input" type="text" placeholder="ws://192.168.1.10:48231?token=..." />
-        <button id="btn-join" class="secondary">Join</button>
+
+    <div id="guest-companions-card" class="card hidden">
+      <div class="title-row">
+        <span class="title">Companion Workspaces</span>
+        <button id="btn-refresh-companions" class="secondary small" title="Check online status">Refresh</button>
       </div>
+      <div id="guest-companions-list"></div>
+    </div>
+
+    <div id="host-companions-card" class="card hidden">
+      <div class="title-row">
+        <span class="title">Hosted Companions</span>
+        <span id="host-comp-count" class="badge">0</span>
+      </div>
+      <div id="host-companions-list"></div>
     </div>
   </div>
 
@@ -430,6 +487,15 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
     const pList = document.getElementById('participants-list');
     const chatList = document.getElementById('chat-list');
     const chatInput = document.getElementById('chat-input');
+    const guestCompCard = document.getElementById('guest-companions-card');
+    const guestCompList = document.getElementById('guest-companions-list');
+    const hostCompCard = document.getElementById('host-companions-card');
+    const hostCompList = document.getElementById('host-companions-list');
+    const hostCompCount = document.getElementById('host-comp-count');
+
+    document.getElementById('btn-refresh-companions').addEventListener('click', () => {
+      vscode.postMessage({ type: 'refreshCompanions' });
+    });
 
     function syncProfile() {
       vscode.postMessage({
@@ -553,6 +619,80 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
         if (st.cursorColor) {
           colorInput.value = st.cursorColor;
         }
+
+        const gComps = st.guestCompanions || [];
+        guestCompCard.classList.toggle('hidden', gComps.length === 0);
+        guestCompList.innerHTML = '';
+        for (const c of gComps) {
+          const item = document.createElement('div');
+          item.className = 'companion-item';
+          const statusText = c.online
+            ? 'Online · ' + (c.participants || 1) + ' active'
+            : 'Offline';
+          item.innerHTML =
+            '<div class="p-info">' +
+              '<span class="status-dot ' + (c.online ? 'online' : '') + '"></span>' +
+              '<div style="min-width:0;">' +
+                '<div class="p-name">' + escapeHtml(c.workspaceName) + '</div>' +
+                '<div class="p-file">' + escapeHtml(c.hostName + ' • ' + statusText) + '</div>' +
+              '</div>' +
+            '</div>';
+          const acts = document.createElement('div');
+          acts.className = 'row';
+          const connBtn = document.createElement('button');
+          connBtn.className = 'small ' + (c.online ? '' : 'secondary');
+          connBtn.disabled = !c.online;
+          connBtn.textContent = c.online ? 'Connect' : 'Offline';
+          connBtn.onclick = () =>
+            vscode.postMessage({ type: 'connectCompanion', payload: c.sessionId });
+          acts.appendChild(connBtn);
+
+          const rmBtn = document.createElement('button');
+          rmBtn.className = 'small secondary';
+          rmBtn.textContent = '×';
+          rmBtn.title = 'Remove companion workspace';
+          rmBtn.onclick = () =>
+            vscode.postMessage({ type: 'removeGuestCompanion', payload: c.sessionId });
+          acts.appendChild(rmBtn);
+          item.appendChild(acts);
+          guestCompList.appendChild(item);
+        }
+
+        const hComps = st.hostCompanions || [];
+        hostCompCard.classList.toggle('hidden', hComps.length === 0);
+        hostCompCount.textContent = String(hComps.length);
+        hostCompList.innerHTML = '';
+        for (const hw of hComps) {
+          const item = document.createElement('div');
+          item.className = 'companion-item';
+          item.innerHTML =
+            '<div class="p-info" style="min-width:0;">' +
+              '<div style="min-width:0;">' +
+                '<div class="p-name">' + escapeHtml(hw.workspaceName) + '</div>' +
+                '<div class="p-file">' +
+                  escapeHtml(hw.members.length + ' companion(s) • Port ' + hw.port) +
+                '</div>' +
+              '</div>' +
+            '</div>';
+          const acts = document.createElement('div');
+          acts.className = 'row';
+          const autoBtn = document.createElement('button');
+          autoBtn.className = 'small ' + (hw.autoHost ? '' : 'secondary');
+          autoBtn.textContent = hw.autoHost ? 'Auto-Host: On' : 'Auto-Host: Off';
+          autoBtn.onclick = () =>
+            vscode.postMessage({ type: 'toggleAutoHost', payload: hw.workspaceRoot });
+          acts.appendChild(autoBtn);
+
+          const rmBtn = document.createElement('button');
+          rmBtn.className = 'small secondary';
+          rmBtn.textContent = '×';
+          rmBtn.title = 'Remove hosted companion workspace';
+          rmBtn.onclick = () =>
+            vscode.postMessage({ type: 'removeHostCompanion', payload: hw.workspaceRoot });
+          acts.appendChild(rmBtn);
+          item.appendChild(acts);
+          hostCompList.appendChild(item);
+        }
         return;
       }
 
@@ -627,10 +767,13 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
           !p.isHost && typeof p.latencyMs === 'number'
             ? ' • ' + p.latencyMs + ' ms'
             : '';
+        const compBadge = p.isCompanion
+          ? '<span class="companion-tag">Companion ★</span>'
+          : '';
         left.innerHTML =
           '<span class="dot" style="background:' + escapeHtml(p.color) + '"></span>' +
           '<div style="min-width:0;">' +
-            '<div class="p-name">' + escapeHtml(p.name) + (p.isHost ? ' (Host)' : '') + (isSelf ? ' (You)' : '') + '</div>' +
+            '<div class="p-name">' + escapeHtml(p.name) + (p.isHost ? ' (Host)' : '') + (isSelf ? ' (You)' : '') + compBadge + '</div>' +
             '<div class="p-file">' + escapeHtml((p.activeFile || 'Idle') + latencySuffix) + '</div>' +
           '</div>';
 
@@ -639,6 +782,8 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
         if (!isSelf) {
           const actions = document.createElement('div');
           actions.className = 'row';
+          actions.style.flexWrap = 'wrap';
+          actions.style.justifyContent = 'flex-end';
           if (st.freeHandAllowed) {
             const followBtn = document.createElement('button');
             followBtn.className = 'small ' + (isFollowing ? '' : 'secondary');
@@ -648,9 +793,25 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
           }
 
           if (st.mode === 'host') {
+            if (!p.isCompanion) {
+              const compBtn = document.createElement('button');
+              compBtn.className = 'small secondary';
+              compBtn.textContent = 'Make Companion';
+              compBtn.title = 'Save this folder as a Companion Workspace so this guest sees when you are online and can tap to connect';
+              compBtn.onclick = () => vscode.postMessage({ type: 'makeCompanion', payload: p.id });
+              actions.appendChild(compBtn);
+            } else if (p.companionId) {
+              const revBtn = document.createElement('button');
+              revBtn.className = 'small secondary';
+              revBtn.textContent = 'Unlink';
+              revBtn.title = 'Remove companion status';
+              revBtn.onclick = () => vscode.postMessage({ type: 'revokeCompanion', payload: p.companionId });
+              actions.appendChild(revBtn);
+            }
+
             const fhBtn = document.createElement('button');
             fhBtn.className = 'small ' + (p.canFreeHand ? 'secondary' : '');
-            fhBtn.textContent = p.canFreeHand ? 'Lock Free Hand' : 'Allow Free Hand';
+            fhBtn.textContent = p.canFreeHand ? 'Lock' : 'Unlock';
             fhBtn.title = p.canFreeHand ? 'Lock guest to follow Host' : 'Allow guest to use Free Hand';
             fhBtn.onclick = () => vscode.postMessage({ type: 'toggleFreeHand', payload: p.id });
             actions.appendChild(fhBtn);

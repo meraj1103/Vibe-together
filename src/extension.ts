@@ -9,20 +9,94 @@ import {
 import { EditorSyncManager } from './editorSync';
 import { CursorManager } from './cursorManager';
 import { SidebarViewProvider } from './sidebarView';
-import { ChatMessage, CodeRef, Participant } from './protocol';
+import { ChatMessage, CodeRef, CompanionInvite, Participant } from './protocol';
+import {
+  CompanionStore,
+  GuestCompanionView,
+  checkCompanionOnline,
+} from './companionStore';
 
 let hostServer: HostServer | null = null;
 let guestClient: GuestClient | null = null;
 let hostWatcher: vscode.FileSystemWatcher | null = null;
+let presenceTimer: NodeJS.Timeout | null = null;
 let statusBar: vscode.StatusBarItem;
 let chatHistory: ChatMessage[] = [];
+let activeHostRoot: string | null = null;
 
 export function activate(context: vscode.ExtensionContext): void {
+  const companionStore = new CompanionStore(context.globalState);
   const fsProvider = new PairFileSystemProvider();
   const editorSync = new EditorSyncManager();
   const cursorManager = new CursorManager(editorSync);
 
   const output = vscode.window.createOutputChannel('VibeTogether');
+
+  let guestCompanionViews: GuestCompanionView[] = [];
+  let presenceCheckInFlight = false;
+
+  async function refreshCompanionsPresence(): Promise<void> {
+    const savedHost = companionStore.getHostWorkspaces();
+    const savedGuest = companionStore.getGuestWorkspaces();
+
+    if (savedGuest.length === 0) {
+      guestCompanionViews = [];
+      sidebar.updateState({
+        hostCompanions: savedHost,
+        guestCompanions: [],
+      });
+      return;
+    }
+
+    if (presenceCheckInFlight) return;
+    presenceCheckInFlight = true;
+    try {
+      guestCompanionViews = await Promise.all(
+        savedGuest.map((c) => checkCompanionOnline(c, 1500))
+      );
+      sidebar.updateState({
+        hostCompanions: savedHost,
+        guestCompanions: guestCompanionViews,
+      });
+    } finally {
+      presenceCheckInFlight = false;
+    }
+  }
+
+  async function handleMakeCompanion(participantId: string): Promise<void> {
+    if (!hostServer || !activeHostRoot) return;
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    if (!folder) return;
+
+    let hw = companionStore.getHostWorkspace(activeHostRoot);
+    if (!hw) {
+      hw = {
+        workspaceRoot: activeHostRoot,
+        workspaceName: folder.name,
+        sessionId: hostServer.sessionId,
+        token: hostServer.token,
+        port: hostServer.port,
+        autoHost: true,
+        members: [],
+        createdAt: Date.now(),
+      };
+      await companionStore.upsertHostWorkspace(hw);
+    }
+
+    const res = hostServer.makeParticipantCompanion(participantId);
+    if (!res) return;
+
+    await companionStore.addHostMember(activeHostRoot, {
+      companionId: res.invite.companionId,
+      name: res.participant.name,
+      color: res.participant.color,
+      addedAt: Date.now(),
+    });
+    sidebar.updateState({ hostCompanions: companionStore.getHostWorkspaces() });
+    vscode.window.showInformationMessage(
+      `${res.participant.name} is now a Companion for "${folder.name}". Auto-host is enabled when you open this folder.`
+    );
+  }
 
   const sidebar = new SidebarViewProvider((action) => {
     switch (action.type) {
@@ -119,6 +193,71 @@ export function activate(context: vscode.ExtensionContext): void {
         break;
       case 'openCodeRef':
         void openCodeRef(action.payload);
+        break;
+      case 'makeCompanion':
+        if (action.payload) {
+          void handleMakeCompanion(action.payload);
+        }
+        break;
+      case 'revokeCompanion':
+        if (action.payload && activeHostRoot) {
+          hostServer?.revokeCompanion(action.payload);
+          void companionStore
+            .removeHostMember(activeHostRoot, action.payload)
+            .then(() => {
+              sidebar.updateState({
+                hostCompanions: companionStore.getHostWorkspaces(),
+              });
+            });
+        }
+        break;
+      case 'refreshCompanions':
+        void refreshCompanionsPresence();
+        break;
+      case 'connectCompanion':
+        if (action.payload) {
+          const target = guestCompanionViews.find(
+            (c) => c.sessionId === action.payload
+          );
+          if (target && target.online && target.activeUrl) {
+            const url = `${target.activeUrl}?token=${target.token}`;
+            void joinSession(url, target.companionId);
+          } else {
+            vscode.window.showWarningMessage(
+              'That companion workspace appears offline right now.'
+            );
+          }
+        }
+        break;
+      case 'removeGuestCompanion':
+        if (action.payload) {
+          void companionStore
+            .removeGuestWorkspace(action.payload)
+            .then(() => refreshCompanionsPresence());
+        }
+        break;
+      case 'removeHostCompanion':
+        if (action.payload) {
+          void companionStore.removeHostWorkspace(action.payload).then(() => {
+            sidebar.updateState({
+              hostCompanions: companionStore.getHostWorkspaces(),
+            });
+          });
+        }
+        break;
+      case 'toggleAutoHost':
+        if (action.payload) {
+          const existing = companionStore.getHostWorkspace(action.payload);
+          if (existing) {
+            void companionStore
+              .setHostAutoHost(action.payload, !existing.autoHost)
+              .then(() => {
+                sidebar.updateState({
+                  hostCompanions: companionStore.getHostWorkspaces(),
+                });
+              });
+          }
+        }
         break;
     }
   });
@@ -257,24 +396,29 @@ export function activate(context: vscode.ExtensionContext): void {
     sidebar.updateState({ chat: chatHistory });
   }
 
-  async function startHostSession(): Promise<void> {
+  async function startHostSession(isAutoHost = false): Promise<void> {
     if (hostServer || guestClient) {
-      vscode.window.showWarningMessage(
-        'A VibeTogether session is already active. Stop it first.'
-      );
+      if (!isAutoHost) {
+        vscode.window.showWarningMessage(
+          'A VibeTogether session is already active. Stop it first.'
+        );
+      }
       return;
     }
 
     const folder = vscode.workspace.workspaceFolders?.[0];
     if (!folder || folder.uri.scheme !== 'file') {
-      vscode.window.showErrorMessage(
-        'Open a local workspace folder before hosting a VibeTogether session.'
-      );
+      if (!isAutoHost) {
+        vscode.window.showErrorMessage(
+          'Open a local workspace folder before hosting a VibeTogether session.'
+        );
+      }
       return;
     }
 
+    const savedCompanion = companionStore.getHostWorkspace(folder.uri.fsPath);
     const cfg = vscode.workspace.getConfiguration('vibetogether');
-    const preferredPort = cfg.get<number>('port', 48231);
+    const preferredPort = savedCompanion?.port || cfg.get<number>('port', 48231);
     const readOnlyByDefault = cfg.get<boolean>('readOnlyByDefault', false);
     const displayName = getDisplayName() || 'Host';
     const cursorColor = getCursorColor();
@@ -303,7 +447,14 @@ export function activate(context: vscode.ExtensionContext): void {
           cursorManager.updateRemoteCursor(participantId, relPath, selections);
         },
         onLog: (line) => output.appendLine(`[Host] ${line}`),
-      }
+      },
+      savedCompanion
+        ? {
+            fixedSessionId: savedCompanion.sessionId,
+            fixedToken: savedCompanion.token,
+            companionIds: savedCompanion.members.map((m) => m.companionId),
+          }
+        : undefined
     );
 
     try {
@@ -316,6 +467,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
 
       hostServer = server;
+      activeHostRoot = folder.uri.fsPath;
       editorSync.setHostMode(folder.uri.fsPath, (relPath, edits) => {
         server.broadcastHostDocChange(relPath, edits);
       });
@@ -337,7 +489,9 @@ export function activate(context: vscode.ExtensionContext): void {
 
       const invites = server.getInviteLinks();
       const primaryInvite = invites.lan[0] || invites.local;
-      await vscode.env.clipboard.writeText(primaryInvite);
+      if (!isAutoHost) {
+        await vscode.env.clipboard.writeText(primaryInvite);
+      }
 
       sidebar.updateState({
         mode: 'host',
@@ -356,19 +510,31 @@ export function activate(context: vscode.ExtensionContext): void {
         reconnecting: null,
         participants: server.getParticipants(),
         chat: [],
+        hostCompanions: companionStore.getHostWorkspaces(),
       });
 
       updateStatusBar('host', 1);
-      vscode.window.showInformationMessage(
-        `VibeTogether session started on port ${port}! Invite link copied to clipboard.`
-      );
+      if (isAutoHost) {
+        vscode.window.showInformationMessage(
+          `VibeTogether auto-hosted companion workspace "${folder.name}" on port ${port}.`
+        );
+      } else {
+        vscode.window.showInformationMessage(
+          `VibeTogether session started on port ${port}! Invite link copied to clipboard.`
+        );
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      vscode.window.showErrorMessage(`Failed to start VibeTogether host: ${msg}`);
+      if (!isAutoHost) {
+        vscode.window.showErrorMessage(`Failed to start VibeTogether host: ${msg}`);
+      }
     }
   }
 
-  async function joinSession(prefilledUrl?: string): Promise<void> {
+  async function joinSession(
+    prefilledUrl?: string,
+    companionId?: string
+  ): Promise<void> {
     if (hostServer || guestClient) {
       vscode.window.showWarningMessage(
         'A VibeTogether session is already active. Stop it first.'
@@ -467,6 +633,22 @@ export function activate(context: vscode.ExtensionContext): void {
         sidebar.updateState({ latencyMs });
         updateStatusBar('guest', client.participants.length, { latencyMs });
       },
+      onCompanionInvite: (invite: CompanionInvite) => {
+        void (async () => {
+          const choice = await vscode.window.showInformationMessage(
+            `${invite.hostName} made you a Companion for "${invite.workspaceName}". Save it for 1-tap connect whenever they're online?`,
+            'Save Companion',
+            'Not Now'
+          );
+          if (choice === 'Save Companion') {
+            await companionStore.saveGuestInvite(invite);
+            await refreshCompanionsPresence();
+            vscode.window.showInformationMessage(
+              `Saved Companion Workspace "${invite.workspaceName}".`
+            );
+          }
+        })();
+      },
       onDisconnected: (reason) => {
         cleanupSession();
         vscode.window.showInformationMessage(
@@ -504,8 +686,11 @@ export function activate(context: vscode.ExtensionContext): void {
     });
 
     try {
-      await client.connect(inviteUrl, displayName, cursorColor);
+      await client.connect(inviteUrl, displayName, cursorColor, false, companionId);
       guestClient = client;
+      if (companionId && client.sessionId) {
+        await companionStore.markGuestConnected(client.sessionId);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       vscode.window.showErrorMessage(`Could not join session: ${msg}`);
@@ -522,6 +707,7 @@ export function activate(context: vscode.ExtensionContext): void {
       hostServer.stop();
       hostServer = null;
     }
+    activeHostRoot = null;
     if (guestClient) {
       guestClient.disconnect();
       guestClient = null;
@@ -599,9 +785,43 @@ export function activate(context: vscode.ExtensionContext): void {
       shareSelectionToChat()
     )
   );
+
+  // Initial companion load & background presence check (idle guest mode)
+  sidebar.updateState({
+    hostCompanions: companionStore.getHostWorkspaces(),
+  });
+  void refreshCompanionsPresence();
+
+  presenceTimer = setInterval(() => {
+    if (!hostServer && !guestClient && companionStore.getGuestWorkspaces().length > 0) {
+      void refreshCompanionsPresence();
+    }
+  }, 8000);
+
+  context.subscriptions.push({
+    dispose: () => {
+      if (presenceTimer) {
+        clearInterval(presenceTimer);
+        presenceTimer = null;
+      }
+    },
+  });
+
+  // Auto-host when opening a saved Companion Workspace folder
+  const activeFolder = vscode.workspace.workspaceFolders?.[0];
+  if (activeFolder && activeFolder.uri.scheme === 'file') {
+    const saved = companionStore.getHostWorkspace(activeFolder.uri.fsPath);
+    if (saved && saved.autoHost) {
+      void startHostSession(true);
+    }
+  }
 }
 
 export function deactivate(): void {
+  if (presenceTimer) {
+    clearInterval(presenceTimer);
+    presenceTimer = null;
+  }
   if (hostWatcher) {
     hostWatcher.dispose();
     hostWatcher = null;

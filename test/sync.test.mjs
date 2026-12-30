@@ -6,6 +6,7 @@ import path from 'node:path';
 import { applyEditsToText, transformEdits } from '../dist-test/ot.js';
 import { HostServer } from '../dist-test/hostServer.js';
 import { GuestClient, parseInviteUrl } from '../dist-test/guestClient.js';
+import { CompanionStore, checkCompanionOnline } from '../dist-test/companionStore.js';
 
 test('OT transforms concurrent edits to identical text', () => {
   const initial = 'hello world';
@@ -249,6 +250,115 @@ test('GuestClient auto-reconnects after unexpected host disconnect', async () =>
   assert.equal(reconnected, true);
 
   guest.disconnect();
+  host2.stop();
+  await fs.promises.rm(tmpDir, { recursive: true, force: true });
+});
+
+test('Companion Workspaces: invite, live status presence, offline detection, and 1-tap reconnect', async () => {
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ct-comp-'));
+  const mem = new Map();
+  const store = new CompanionStore({
+    get: (k) => mem.get(k),
+    update: (k, v) => { mem.set(k, v); },
+  });
+
+  const makeHost = (opts) =>
+    new HostServer(tmpDir, 'team-app', 'Alice', '#FF5500', false, {
+      onParticipantsChanged: () => {},
+      onChatMessage: () => {},
+      onRemoteDocChange: () => {},
+      onReadDocumentText: async () => null,
+      onSaveDocument: async () => {},
+      onRemoteCursor: () => {},
+      onLog: () => {},
+    }, opts);
+
+  const host1 = makeHost();
+  const port = await host1.start(0);
+  const invite = host1.getInviteLinks().local;
+
+  let receivedInvite = null;
+  const guest1 = new GuestClient({
+    onConnected: () => {},
+    onDisconnected: () => {},
+    onCompanionInvite: (inv) => { receivedInvite = inv; },
+    onParticipantsChanged: () => {},
+    onReadOnlyChanged: () => {},
+    onFsEvents: () => {},
+    onDocSnapshot: () => {},
+    onRemoteDocChange: () => {},
+    onRemoteCursor: () => {},
+    onChatMessage: () => {},
+    onLog: () => {},
+  });
+
+  await guest1.connect(invite, 'Bob', '#00CC88');
+  const bob = host1.getParticipants().find((p) => p.name === 'Bob');
+  assert.ok(bob);
+
+  // Host promotes Bob to Companion
+  const created = host1.makeParticipantCompanion(bob.id);
+  assert.ok(created);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(receivedInvite);
+  assert.equal(receivedInvite.workspaceName, 'team-app');
+  assert.equal(receivedInvite.sessionId, host1.sessionId);
+
+  // Guest saves Companion Workspace
+  await store.saveGuestInvite(receivedInvite);
+  await store.upsertHostWorkspace({
+    workspaceRoot: tmpDir,
+    workspaceName: 'team-app',
+    sessionId: host1.sessionId,
+    token: host1.token,
+    port,
+    autoHost: true,
+    members: [{ companionId: created.invite.companionId, name: 'Bob', color: '#00CC88', addedAt: Date.now() }],
+    createdAt: Date.now(),
+  });
+
+  const savedGuest = store.getGuestWorkspaces()[0];
+  const onlineCheck = await checkCompanionOnline(savedGuest, 1000);
+  assert.equal(onlineCheck.online, true);
+  assert.equal(onlineCheck.participants, 2);
+
+  // Host closes folder -> guest sees Offline
+  guest1.disconnect();
+  host1.stop();
+  const offlineCheck = await checkCompanionOnline(savedGuest, 400);
+  assert.equal(offlineCheck.online, false);
+
+  // Host reopens folder (auto-host with persistent sessionId, token & companionIds)
+  const hw = store.getHostWorkspace(tmpDir);
+  const host2 = makeHost({
+    fixedSessionId: hw.sessionId,
+    fixedToken: hw.token,
+    companionIds: hw.members.map((m) => m.companionId),
+  });
+  await host2.start(hw.port);
+
+  const onlineAgain = await checkCompanionOnline(savedGuest, 1000);
+  assert.equal(onlineAgain.online, true);
+  assert.equal(onlineAgain.participants, 1);
+
+  // Guest 1-tap connects using saved companion URL, token & companionId
+  const guest2 = new GuestClient({
+    onConnected: () => {},
+    onDisconnected: () => {},
+    onParticipantsChanged: () => {},
+    onReadOnlyChanged: () => {},
+    onFsEvents: () => {},
+    onDocSnapshot: () => {},
+    onRemoteDocChange: () => {},
+    onRemoteCursor: () => {},
+    onChatMessage: () => {},
+    onLog: () => {},
+  });
+  await guest2.connect(`${onlineAgain.activeUrl}?token=${savedGuest.token}`, 'Bob', '#00CC88', false, savedGuest.companionId);
+  const returningBob = host2.getParticipants().find((p) => p.name === 'Bob');
+  assert.equal(returningBob?.isCompanion, true);
+
+  guest2.disconnect();
   host2.stop();
   await fs.promises.rm(tmpDir, { recursive: true, force: true });
 });

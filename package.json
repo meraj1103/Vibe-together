@@ -2,7 +2,7 @@
   "name": "vibetogether",
   "displayName": "VibeTogether — Unlimited Live Coding",
   "description": "Zero-time-limit, peer-hosted live collaborative coding for Antigravity & VS Code. Share your workspace, edit in real time, see live cursors, follow teammates, and chat — no accounts or session limits.",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "publisher": "VibeTogether",
   "icon": "media/logo.png",
   "license": "MIT",
@@ -106,7 +106,7 @@
     "build": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --sourcemap",
     "watch": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --sourcemap --watch",
     "typecheck": "tsc --noEmit",
-    "test": "esbuild src/ot.ts src/protocol.ts src/hostServer.ts src/guestClient.ts --outdir=dist-test --format=cjs --platform=node && node --test test/*.test.mjs",
+    "test": "esbuild src/ot.ts src/protocol.ts src/hostServer.ts src/guestClient.ts src/companionStore.ts --outdir=dist-test --format=cjs --platform=node && node --test test/*.test.mjs",
     "package": "npm run typecheck && npm run build && vsce package --no-dependencies"
   },
   "dependencies": {

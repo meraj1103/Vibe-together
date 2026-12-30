@@ -7,6 +7,8 @@ import { WebSocketServer, WebSocket } from 'ws';
 import {
   ChatMessage,
   CodeRef,
+  CompanionInvite,
+  CompanionStatusPayload,
   PARTICIPANT_COLORS,
   Participant,
   ProtocolMessage,
@@ -36,12 +38,19 @@ interface DocSyncState {
   buffer: string | null;
 }
 
+export interface HostServerOptions {
+  fixedSessionId?: string;
+  fixedToken?: string;
+  companionIds?: string[];
+}
+
 export class HostServer {
   private httpServer: http.Server | null = null;
   private wss: WebSocketServer | null = null;
   private clients = new Map<WebSocket, Participant>();
   private docStates = new Map<string, DocSyncState>();
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private readonly companionIds: Set<string>;
 
   public readonly sessionId: string;
   public readonly token: string;
@@ -55,10 +64,12 @@ export class HostServer {
     hostName: string,
     hostColor: string,
     initialReadOnly: boolean,
-    private readonly callbacks: HostServerCallbacks
+    private readonly callbacks: HostServerCallbacks,
+    options?: HostServerOptions
   ) {
-    this.sessionId = crypto.randomBytes(6).toString('hex');
-    this.token = crypto.randomBytes(4).toString('hex');
+    this.sessionId = options?.fixedSessionId || crypto.randomBytes(6).toString('hex');
+    this.token = options?.fixedToken || crypto.randomBytes(4).toString('hex');
+    this.companionIds = new Set(options?.companionIds ?? []);
     this.readOnly = initialReadOnly;
     this.hostParticipant = {
       id: 'host',
@@ -74,6 +85,23 @@ export class HostServer {
   public async start(preferredPort: number): Promise<number> {
     return new Promise((resolve, reject) => {
       const server = http.createServer((req, res) => {
+        const reqPath = (req.url || '/').split('?')[0];
+        if (reqPath === '/vibetogether/status') {
+          const payload: CompanionStatusPayload = {
+            ok: true,
+            sessionId: this.sessionId,
+            workspaceName: this.workspaceName,
+            hostName: this.hostParticipant.name,
+            hostColor: this.hostParticipant.color,
+            participants: this.getParticipants().length,
+          };
+          res.writeHead(200, {
+            'Content-Type': 'application/json',
+            'Cache-Control': 'no-store',
+          });
+          res.end(JSON.stringify(payload));
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'text/plain' });
         res.end(`VibeTogether Live Server (${this.workspaceName})\n`);
       });
@@ -148,6 +176,67 @@ export class HostServer {
       local: `ws://127.0.0.1:${this.port}?token=${this.token}`,
       lan,
     };
+  }
+
+  public getCompanionWsUrls(): string[] {
+    const interfaces = os.networkInterfaces();
+    const urls: string[] = [];
+    for (const iface of Object.values(interfaces)) {
+      if (!iface) continue;
+      for (const info of iface) {
+        if (info.family === 'IPv4' && !info.internal) {
+          urls.push(`ws://${info.address}:${this.port}`);
+        }
+      }
+    }
+    urls.push(`ws://127.0.0.1:${this.port}`);
+    return urls;
+  }
+
+  public makeParticipantCompanion(
+    participantId: string,
+    companionId?: string
+  ): { invite: CompanionInvite; participant: Participant } | null {
+    for (const [ws, p] of this.clients) {
+      if (p.id === participantId) {
+        const cid = companionId || p.companionId || crypto.randomBytes(6).toString('hex');
+        p.companionId = cid;
+        p.isCompanion = true;
+        this.companionIds.add(cid);
+
+        const invite: CompanionInvite = {
+          companionId: cid,
+          sessionId: this.sessionId,
+          workspaceName: this.workspaceName,
+          hostName: this.hostParticipant.name,
+          hostColor: this.hostParticipant.color,
+          wsUrls: this.getCompanionWsUrls(),
+          token: this.token,
+          port: this.port,
+        };
+
+        this.send(ws, { type: 'companion_invite', invite });
+        this.broadcastParticipants();
+        this.emitSystemNotice(`${p.name} was added as a Companion for "${this.workspaceName}"`);
+        this.callbacks.onLog(`Added ${p.name} as a Companion (${cid})`);
+        return { invite, participant: { ...p } };
+      }
+    }
+    return null;
+  }
+
+  public revokeCompanion(companionId: string): void {
+    this.companionIds.delete(companionId);
+    let changed = false;
+    for (const [, p] of this.clients) {
+      if (p.companionId === companionId) {
+        p.isCompanion = false;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.broadcastParticipants();
+    }
   }
 
   public setReadOnly(readOnly: boolean): void {
@@ -300,6 +389,13 @@ export class HostServer {
           msg.color && /^#[0-9a-fA-F]{6}$/.test(msg.color)
             ? msg.color
             : PARTICIPANT_COLORS[idx % PARTICIPANT_COLORS.length];
+        const incomingCompanionId =
+          typeof msg.companionId === 'string' && msg.companionId.trim()
+            ? msg.companionId.trim()
+            : undefined;
+        const isKnownCompanion = Boolean(
+          incomingCompanionId && this.companionIds.has(incomingCompanionId)
+        );
         const participant: Participant = {
           id: crypto.randomBytes(5).toString('hex'),
           name: msg.name?.trim() || `Guest ${idx}`,
@@ -308,6 +404,8 @@ export class HostServer {
           canFreeHand: true,
           activeFile: null,
           selections: [],
+          ...(incomingCompanionId ? { companionId: incomingCompanionId } : {}),
+          ...(isKnownCompanion ? { isCompanion: true } : {}),
         };
         this.clients.set(ws, participant);
 

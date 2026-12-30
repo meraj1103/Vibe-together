@@ -2291,8 +2291,8 @@ var require_websocket = __commonJS({
   "node_modules/ws/lib/websocket.js"(exports2, module2) {
     "use strict";
     var EventEmitter2 = require("events");
-    var https = require("https");
-    var http2 = require("http");
+    var https2 = require("https");
+    var http3 = require("http");
     var net = require("net");
     var querystring = require("querystring");
     var tls = require("tls");
@@ -2851,7 +2851,7 @@ var require_websocket = __commonJS({
       }
       const defaultPort = isSecure ? 443 : 80;
       const key = randomBytes3(16).toString("base64");
-      const request = isSecure ? https.request : http2.request;
+      const request = isSecure ? https2.request : http3.request;
       const protocolSet = /* @__PURE__ */ new Set();
       let perMessageDeflate;
       opts.createConnection = opts.createConnection || (isSecure ? tlsConnect : netConnect);
@@ -3376,7 +3376,7 @@ var require_websocket_server = __commonJS({
   "node_modules/ws/lib/websocket-server.js"(exports2, module2) {
     "use strict";
     var EventEmitter2 = require("events");
-    var http2 = require("http");
+    var http3 = require("http");
     var { Duplex } = require("stream");
     var { createHash } = require("crypto");
     var extension2 = require_extension();
@@ -3460,8 +3460,8 @@ var require_websocket_server = __commonJS({
           );
         }
         if (options.port != null) {
-          this._server = http2.createServer((req, res) => {
-            const body = http2.STATUS_CODES[426];
+          this._server = http3.createServer((req, res) => {
+            const body = http3.STATUS_CODES[426];
             res.writeHead(426, {
               "Content-Length": body.length,
               "Content-Type": "text/plain"
@@ -3750,7 +3750,7 @@ var require_websocket_server = __commonJS({
       this.destroy();
     }
     function abortHandshake(socket, code, message, headers) {
-      message = message || http2.STATUS_CODES[code];
+      message = message || http3.STATUS_CODES[code];
       headers = {
         Connection: "close",
         "Content-Type": "text/html",
@@ -3759,7 +3759,7 @@ var require_websocket_server = __commonJS({
       };
       socket.once("finish", socket.destroy);
       socket.end(
-        `HTTP/1.1 ${code} ${http2.STATUS_CODES[code]}\r
+        `HTTP/1.1 ${code} ${http3.STATUS_CODES[code]}\r
 ` + Object.keys(headers).map((h) => `${h}: ${headers[h]}`).join("\r\n") + "\r\n\r\n" + message
       );
     }
@@ -3888,12 +3888,13 @@ function transformEdits(ops, history, opHasPriority = false) {
 
 // src/hostServer.ts
 var HostServer = class {
-  constructor(workspaceRoot, workspaceName, hostName, hostColor, initialReadOnly, callbacks) {
+  constructor(workspaceRoot, workspaceName, hostName, hostColor, initialReadOnly, callbacks, options) {
     this.workspaceRoot = workspaceRoot;
     this.workspaceName = workspaceName;
     this.callbacks = callbacks;
-    this.sessionId = crypto.randomBytes(6).toString("hex");
-    this.token = crypto.randomBytes(4).toString("hex");
+    this.sessionId = options?.fixedSessionId || crypto.randomBytes(6).toString("hex");
+    this.token = options?.fixedToken || crypto.randomBytes(4).toString("hex");
+    this.companionIds = new Set(options?.companionIds ?? []);
     this.readOnly = initialReadOnly;
     this.hostParticipant = {
       id: "host",
@@ -3910,6 +3911,7 @@ var HostServer = class {
   clients = /* @__PURE__ */ new Map();
   docStates = /* @__PURE__ */ new Map();
   heartbeatTimer = null;
+  companionIds;
   sessionId;
   token;
   port = 0;
@@ -3918,6 +3920,23 @@ var HostServer = class {
   async start(preferredPort) {
     return new Promise((resolve2, reject) => {
       const server = http.createServer((req, res) => {
+        const reqPath = (req.url || "/").split("?")[0];
+        if (reqPath === "/vibetogether/status") {
+          const payload = {
+            ok: true,
+            sessionId: this.sessionId,
+            workspaceName: this.workspaceName,
+            hostName: this.hostParticipant.name,
+            hostColor: this.hostParticipant.color,
+            participants: this.getParticipants().length
+          };
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "Cache-Control": "no-store"
+          });
+          res.end(JSON.stringify(payload));
+          return;
+        }
         res.writeHead(200, { "Content-Type": "text/plain" });
         res.end(`VibeTogether Live Server (${this.workspaceName})
 `);
@@ -3983,6 +4002,59 @@ var HostServer = class {
       local: `ws://127.0.0.1:${this.port}?token=${this.token}`,
       lan
     };
+  }
+  getCompanionWsUrls() {
+    const interfaces = os.networkInterfaces();
+    const urls = [];
+    for (const iface of Object.values(interfaces)) {
+      if (!iface) continue;
+      for (const info of iface) {
+        if (info.family === "IPv4" && !info.internal) {
+          urls.push(`ws://${info.address}:${this.port}`);
+        }
+      }
+    }
+    urls.push(`ws://127.0.0.1:${this.port}`);
+    return urls;
+  }
+  makeParticipantCompanion(participantId, companionId) {
+    for (const [ws, p] of this.clients) {
+      if (p.id === participantId) {
+        const cid = companionId || p.companionId || crypto.randomBytes(6).toString("hex");
+        p.companionId = cid;
+        p.isCompanion = true;
+        this.companionIds.add(cid);
+        const invite = {
+          companionId: cid,
+          sessionId: this.sessionId,
+          workspaceName: this.workspaceName,
+          hostName: this.hostParticipant.name,
+          hostColor: this.hostParticipant.color,
+          wsUrls: this.getCompanionWsUrls(),
+          token: this.token,
+          port: this.port
+        };
+        this.send(ws, { type: "companion_invite", invite });
+        this.broadcastParticipants();
+        this.emitSystemNotice(`${p.name} was added as a Companion for "${this.workspaceName}"`);
+        this.callbacks.onLog(`Added ${p.name} as a Companion (${cid})`);
+        return { invite, participant: { ...p } };
+      }
+    }
+    return null;
+  }
+  revokeCompanion(companionId) {
+    this.companionIds.delete(companionId);
+    let changed = false;
+    for (const [, p] of this.clients) {
+      if (p.companionId === companionId) {
+        p.isCompanion = false;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.broadcastParticipants();
+    }
   }
   setReadOnly(readOnly) {
     this.readOnly = readOnly;
@@ -4118,6 +4190,10 @@ var HostServer = class {
         clearTimeout(authTimeout);
         const idx = this.clients.size + 1;
         const customColor = msg.color && /^#[0-9a-fA-F]{6}$/.test(msg.color) ? msg.color : PARTICIPANT_COLORS[idx % PARTICIPANT_COLORS.length];
+        const incomingCompanionId = typeof msg.companionId === "string" && msg.companionId.trim() ? msg.companionId.trim() : void 0;
+        const isKnownCompanion = Boolean(
+          incomingCompanionId && this.companionIds.has(incomingCompanionId)
+        );
         const participant2 = {
           id: crypto.randomBytes(5).toString("hex"),
           name: msg.name?.trim() || `Guest ${idx}`,
@@ -4125,7 +4201,9 @@ var HostServer = class {
           isHost: false,
           canFreeHand: true,
           activeFile: null,
-          selections: []
+          selections: [],
+          ...incomingCompanionId ? { companionId: incomingCompanionId } : {},
+          ...isKnownCompanion ? { isCompanion: true } : {}
         };
         this.clients.set(ws, participant2);
         this.send(ws, {
@@ -4436,13 +4514,14 @@ var GuestClient = class {
   lastInviteUrl = "";
   lastDisplayName = "";
   lastColor;
+  lastCompanionId;
   participantId = "";
   sessionId = "";
   workspaceName = "";
   readOnly = false;
   participants = [];
   latencyMs = null;
-  async connect(inviteUrl, displayName, color, isReconnect = false) {
+  async connect(inviteUrl, displayName, color, isReconnect = false, companionId) {
     const parsed = parseInviteUrl(inviteUrl);
     if (!parsed) {
       throw new Error(
@@ -4452,6 +4531,9 @@ var GuestClient = class {
     this.lastInviteUrl = inviteUrl;
     this.lastDisplayName = displayName;
     this.lastColor = color;
+    if (companionId !== void 0) {
+      this.lastCompanionId = companionId;
+    }
     if (!isReconnect) {
       this.manualDisconnect = false;
       this.reconnectAttempt = 0;
@@ -4465,7 +4547,8 @@ var GuestClient = class {
           type: "hello",
           token: parsed.token,
           name: displayName,
-          color
+          color,
+          ...this.lastCompanionId ? { companionId: this.lastCompanionId } : {}
         });
         this.heartbeatTimer = setInterval(() => {
           this.send({ type: "ping", ts: Date.now() });
@@ -4754,6 +4837,9 @@ var GuestClient = class {
           kind: msg.kind,
           codeRef: msg.codeRef
         });
+        break;
+      case "companion_invite":
+        this.callbacks.onCompanionInvite?.(msg.invite);
         break;
     }
   }
@@ -5339,7 +5425,9 @@ var SidebarViewProvider = class {
     latencyMs: null,
     reconnecting: null,
     participants: [],
-    chat: []
+    chat: [],
+    guestCompanions: [],
+    hostCompanions: []
   };
   resolveWebviewView(webviewView) {
     this.view = webviewView;
@@ -5617,32 +5705,81 @@ var SidebarViewProvider = class {
     border: 1px solid var(--vscode-inputValidation-warningBorder, #cca700);
     color: var(--vscode-foreground);
   }
+  .companion-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 0;
+    border-bottom: 1px solid var(--vscode-widget-border, rgba(128,128,128,0.12));
+  }
+  .companion-item:last-child { border-bottom: none; }
+  .status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--vscode-descriptionForeground);
+    opacity: 0.45;
+  }
+  .status-dot.online {
+    background: #73c991;
+    opacity: 1;
+    box-shadow: 0 0 0 2px rgba(115, 201, 145, 0.22);
+  }
+  .companion-tag {
+    font-size: 9.5px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: rgba(229, 192, 123, 0.18);
+    color: #e5c07b;
+    margin-left: 4px;
+  }
   .hidden { display: none !important; }
 </style>
 </head>
 <body>
-  <div id="idle-view" class="card">
-    <div class="title-row">
-      <span class="title">VibeTogether</span>
-      <span class="badge">No Time Limit</span>
-    </div>
-    <p class="muted">
-      Host your workspace directly from Antigravity or join a teammate's session. Peer-hosted, zero accounts, unlimited duration.
-    </p>
-    <div style="display: flex; flex-direction: column; gap: 6px;">
-      <label class="muted" for="name-input">Your Name &amp; Cursor Color</label>
-      <div class="row">
-        <input id="name-input" type="text" placeholder="Enter name" style="flex: 1;" />
-        <input id="color-input" type="color" value="#61AFEF" title="Choose your cursor color" style="width: 36px; height: 28px; padding: 2px; cursor: pointer;" />
+  <div id="idle-view" style="display: flex; flex-direction: column; gap: 12px;">
+    <div class="card">
+      <div class="title-row">
+        <span class="title">VibeTogether</span>
+        <span class="badge">No Time Limit</span>
+      </div>
+      <p class="muted">
+        Host your workspace directly from Antigravity or join a teammate's session. Peer-hosted, zero accounts, unlimited duration.
+      </p>
+      <div style="display: flex; flex-direction: column; gap: 6px;">
+        <label class="muted" for="name-input">Your Name &amp; Cursor Color</label>
+        <div class="row">
+          <input id="name-input" type="text" placeholder="Enter name" style="flex: 1;" />
+          <input id="color-input" type="color" value="#61AFEF" title="Choose your cursor color" style="width: 36px; height: 28px; padding: 2px; cursor: pointer;" />
+        </div>
+      </div>
+      <button id="btn-host">Start Hosting Session</button>
+      <div style="border-top: 1px solid var(--vscode-widget-border, rgba(128,128,128,0.2)); padding-top: 10px; display: flex; flex-direction: column; gap: 6px;">
+        <label class="muted" for="join-input">Have an invite link?</label>
+        <div class="row">
+          <input id="join-input" type="text" placeholder="ws://192.168.1.10:48231?token=..." />
+          <button id="btn-join" class="secondary">Join</button>
+        </div>
       </div>
     </div>
-    <button id="btn-host">Start Hosting Session</button>
-    <div style="border-top: 1px solid var(--vscode-widget-border, rgba(128,128,128,0.2)); padding-top: 10px; display: flex; flex-direction: column; gap: 6px;">
-      <label class="muted" for="join-input">Have an invite link?</label>
-      <div class="row">
-        <input id="join-input" type="text" placeholder="ws://192.168.1.10:48231?token=..." />
-        <button id="btn-join" class="secondary">Join</button>
+
+    <div id="guest-companions-card" class="card hidden">
+      <div class="title-row">
+        <span class="title">Companion Workspaces</span>
+        <button id="btn-refresh-companions" class="secondary small" title="Check online status">Refresh</button>
       </div>
+      <div id="guest-companions-list"></div>
+    </div>
+
+    <div id="host-companions-card" class="card hidden">
+      <div class="title-row">
+        <span class="title">Hosted Companions</span>
+        <span id="host-comp-count" class="badge">0</span>
+      </div>
+      <div id="host-companions-list"></div>
     </div>
   </div>
 
@@ -5722,6 +5859,15 @@ var SidebarViewProvider = class {
     const pList = document.getElementById('participants-list');
     const chatList = document.getElementById('chat-list');
     const chatInput = document.getElementById('chat-input');
+    const guestCompCard = document.getElementById('guest-companions-card');
+    const guestCompList = document.getElementById('guest-companions-list');
+    const hostCompCard = document.getElementById('host-companions-card');
+    const hostCompList = document.getElementById('host-companions-list');
+    const hostCompCount = document.getElementById('host-comp-count');
+
+    document.getElementById('btn-refresh-companions').addEventListener('click', () => {
+      vscode.postMessage({ type: 'refreshCompanions' });
+    });
 
     function syncProfile() {
       vscode.postMessage({
@@ -5845,6 +5991,80 @@ var SidebarViewProvider = class {
         if (st.cursorColor) {
           colorInput.value = st.cursorColor;
         }
+
+        const gComps = st.guestCompanions || [];
+        guestCompCard.classList.toggle('hidden', gComps.length === 0);
+        guestCompList.innerHTML = '';
+        for (const c of gComps) {
+          const item = document.createElement('div');
+          item.className = 'companion-item';
+          const statusText = c.online
+            ? 'Online \xB7 ' + (c.participants || 1) + ' active'
+            : 'Offline';
+          item.innerHTML =
+            '<div class="p-info">' +
+              '<span class="status-dot ' + (c.online ? 'online' : '') + '"></span>' +
+              '<div style="min-width:0;">' +
+                '<div class="p-name">' + escapeHtml(c.workspaceName) + '</div>' +
+                '<div class="p-file">' + escapeHtml(c.hostName + ' \u2022 ' + statusText) + '</div>' +
+              '</div>' +
+            '</div>';
+          const acts = document.createElement('div');
+          acts.className = 'row';
+          const connBtn = document.createElement('button');
+          connBtn.className = 'small ' + (c.online ? '' : 'secondary');
+          connBtn.disabled = !c.online;
+          connBtn.textContent = c.online ? 'Connect' : 'Offline';
+          connBtn.onclick = () =>
+            vscode.postMessage({ type: 'connectCompanion', payload: c.sessionId });
+          acts.appendChild(connBtn);
+
+          const rmBtn = document.createElement('button');
+          rmBtn.className = 'small secondary';
+          rmBtn.textContent = '\xD7';
+          rmBtn.title = 'Remove companion workspace';
+          rmBtn.onclick = () =>
+            vscode.postMessage({ type: 'removeGuestCompanion', payload: c.sessionId });
+          acts.appendChild(rmBtn);
+          item.appendChild(acts);
+          guestCompList.appendChild(item);
+        }
+
+        const hComps = st.hostCompanions || [];
+        hostCompCard.classList.toggle('hidden', hComps.length === 0);
+        hostCompCount.textContent = String(hComps.length);
+        hostCompList.innerHTML = '';
+        for (const hw of hComps) {
+          const item = document.createElement('div');
+          item.className = 'companion-item';
+          item.innerHTML =
+            '<div class="p-info" style="min-width:0;">' +
+              '<div style="min-width:0;">' +
+                '<div class="p-name">' + escapeHtml(hw.workspaceName) + '</div>' +
+                '<div class="p-file">' +
+                  escapeHtml(hw.members.length + ' companion(s) \u2022 Port ' + hw.port) +
+                '</div>' +
+              '</div>' +
+            '</div>';
+          const acts = document.createElement('div');
+          acts.className = 'row';
+          const autoBtn = document.createElement('button');
+          autoBtn.className = 'small ' + (hw.autoHost ? '' : 'secondary');
+          autoBtn.textContent = hw.autoHost ? 'Auto-Host: On' : 'Auto-Host: Off';
+          autoBtn.onclick = () =>
+            vscode.postMessage({ type: 'toggleAutoHost', payload: hw.workspaceRoot });
+          acts.appendChild(autoBtn);
+
+          const rmBtn = document.createElement('button');
+          rmBtn.className = 'small secondary';
+          rmBtn.textContent = '\xD7';
+          rmBtn.title = 'Remove hosted companion workspace';
+          rmBtn.onclick = () =>
+            vscode.postMessage({ type: 'removeHostCompanion', payload: hw.workspaceRoot });
+          acts.appendChild(rmBtn);
+          item.appendChild(acts);
+          hostCompList.appendChild(item);
+        }
         return;
       }
 
@@ -5919,10 +6139,13 @@ var SidebarViewProvider = class {
           !p.isHost && typeof p.latencyMs === 'number'
             ? ' \u2022 ' + p.latencyMs + ' ms'
             : '';
+        const compBadge = p.isCompanion
+          ? '<span class="companion-tag">Companion \u2605</span>'
+          : '';
         left.innerHTML =
           '<span class="dot" style="background:' + escapeHtml(p.color) + '"></span>' +
           '<div style="min-width:0;">' +
-            '<div class="p-name">' + escapeHtml(p.name) + (p.isHost ? ' (Host)' : '') + (isSelf ? ' (You)' : '') + '</div>' +
+            '<div class="p-name">' + escapeHtml(p.name) + (p.isHost ? ' (Host)' : '') + (isSelf ? ' (You)' : '') + compBadge + '</div>' +
             '<div class="p-file">' + escapeHtml((p.activeFile || 'Idle') + latencySuffix) + '</div>' +
           '</div>';
 
@@ -5931,6 +6154,8 @@ var SidebarViewProvider = class {
         if (!isSelf) {
           const actions = document.createElement('div');
           actions.className = 'row';
+          actions.style.flexWrap = 'wrap';
+          actions.style.justifyContent = 'flex-end';
           if (st.freeHandAllowed) {
             const followBtn = document.createElement('button');
             followBtn.className = 'small ' + (isFollowing ? '' : 'secondary');
@@ -5940,9 +6165,25 @@ var SidebarViewProvider = class {
           }
 
           if (st.mode === 'host') {
+            if (!p.isCompanion) {
+              const compBtn = document.createElement('button');
+              compBtn.className = 'small secondary';
+              compBtn.textContent = 'Make Companion';
+              compBtn.title = 'Save this folder as a Companion Workspace so this guest sees when you are online and can tap to connect';
+              compBtn.onclick = () => vscode.postMessage({ type: 'makeCompanion', payload: p.id });
+              actions.appendChild(compBtn);
+            } else if (p.companionId) {
+              const revBtn = document.createElement('button');
+              revBtn.className = 'small secondary';
+              revBtn.textContent = 'Unlink';
+              revBtn.title = 'Remove companion status';
+              revBtn.onclick = () => vscode.postMessage({ type: 'revokeCompanion', payload: p.companionId });
+              actions.appendChild(revBtn);
+            }
+
             const fhBtn = document.createElement('button');
             fhBtn.className = 'small ' + (p.canFreeHand ? 'secondary' : '');
-            fhBtn.textContent = p.canFreeHand ? 'Lock Free Hand' : 'Allow Free Hand';
+            fhBtn.textContent = p.canFreeHand ? 'Lock' : 'Unlock';
             fhBtn.title = p.canFreeHand ? 'Lock guest to follow Host' : 'Allow guest to use Free Hand';
             fhBtn.onclick = () => vscode.postMessage({ type: 'toggleFreeHand', payload: p.id });
             actions.appendChild(fhBtn);
@@ -6016,17 +6257,248 @@ var SidebarViewProvider = class {
   }
 };
 
+// src/companionStore.ts
+var http2 = __toESM(require("http"));
+var https = __toESM(require("https"));
+var HOST_STORAGE_KEY = "vibetogether.hostCompanions";
+var GUEST_STORAGE_KEY = "vibetogether.guestCompanions";
+function normalizeRoot(p) {
+  return p.replace(/[\\/]+$/, "").toLowerCase();
+}
+var CompanionStore = class {
+  constructor(storage) {
+    this.storage = storage;
+  }
+  getHostWorkspaces() {
+    return this.storage.get(HOST_STORAGE_KEY) ?? [];
+  }
+  getHostWorkspace(workspaceRoot) {
+    const key = normalizeRoot(workspaceRoot);
+    return this.getHostWorkspaces().find((w) => normalizeRoot(w.workspaceRoot) === key);
+  }
+  async upsertHostWorkspace(ws) {
+    const list = this.getHostWorkspaces();
+    const key = normalizeRoot(ws.workspaceRoot);
+    const idx = list.findIndex((w) => normalizeRoot(w.workspaceRoot) === key);
+    if (idx === -1) {
+      list.push(ws);
+    } else {
+      list[idx] = ws;
+    }
+    await this.storage.update(HOST_STORAGE_KEY, list);
+  }
+  async addHostMember(workspaceRoot, member) {
+    const ws = this.getHostWorkspace(workspaceRoot);
+    if (!ws) return void 0;
+    const existing = ws.members.find((m) => m.companionId === member.companionId);
+    if (!existing) {
+      ws.members.push(member);
+      await this.upsertHostWorkspace(ws);
+    }
+    return ws;
+  }
+  async removeHostMember(workspaceRoot, companionId) {
+    const ws = this.getHostWorkspace(workspaceRoot);
+    if (!ws) return;
+    ws.members = ws.members.filter((m) => m.companionId !== companionId);
+    await this.upsertHostWorkspace(ws);
+  }
+  async setHostAutoHost(workspaceRoot, autoHost) {
+    const ws = this.getHostWorkspace(workspaceRoot);
+    if (!ws) return;
+    ws.autoHost = autoHost;
+    await this.upsertHostWorkspace(ws);
+  }
+  async removeHostWorkspace(workspaceRoot) {
+    const key = normalizeRoot(workspaceRoot);
+    const next = this.getHostWorkspaces().filter(
+      (w) => normalizeRoot(w.workspaceRoot) !== key
+    );
+    await this.storage.update(HOST_STORAGE_KEY, next);
+  }
+  getGuestWorkspaces() {
+    return this.storage.get(GUEST_STORAGE_KEY) ?? [];
+  }
+  async saveGuestInvite(invite) {
+    const list = this.getGuestWorkspaces();
+    const idx = list.findIndex((w) => w.sessionId === invite.sessionId);
+    const entry = {
+      companionId: invite.companionId,
+      sessionId: invite.sessionId,
+      workspaceName: invite.workspaceName,
+      hostName: invite.hostName,
+      hostColor: invite.hostColor,
+      wsUrls: Array.from(new Set(invite.wsUrls.filter(Boolean))),
+      token: invite.token,
+      port: invite.port,
+      addedAt: idx === -1 ? Date.now() : list[idx].addedAt,
+      lastConnectedAt: Date.now()
+    };
+    if (idx === -1) {
+      list.push(entry);
+    } else {
+      list[idx] = entry;
+    }
+    await this.storage.update(GUEST_STORAGE_KEY, list);
+  }
+  async markGuestConnected(sessionId) {
+    const list = this.getGuestWorkspaces();
+    const found = list.find((w) => w.sessionId === sessionId);
+    if (found) {
+      found.lastConnectedAt = Date.now();
+      await this.storage.update(GUEST_STORAGE_KEY, list);
+    }
+  }
+  async removeGuestWorkspace(sessionId) {
+    const next = this.getGuestWorkspaces().filter((w) => w.sessionId !== sessionId);
+    await this.storage.update(GUEST_STORAGE_KEY, next);
+  }
+};
+function wsUrlToStatusUrl(wsUrl) {
+  try {
+    const parsed = new URL(wsUrl.trim());
+    parsed.protocol = parsed.protocol === "wss:" ? "https:" : "http:";
+    parsed.search = "";
+    parsed.pathname = "/vibetogether/status";
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+function fetchStatusJson(url, timeoutMs) {
+  return new Promise((resolve2) => {
+    const lib = url.startsWith("https:") ? https : http2;
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve2(val);
+    };
+    const req = lib.get(url, { timeout: timeoutMs }, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume();
+        finish(null);
+        return;
+      }
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        try {
+          const parsed = JSON.parse(
+            Buffer.concat(chunks).toString("utf8")
+          );
+          if (parsed && parsed.ok === true && typeof parsed.sessionId === "string") {
+            finish(parsed);
+          } else {
+            finish(null);
+          }
+        } catch {
+          finish(null);
+        }
+      });
+    });
+    req.on("timeout", () => {
+      req.destroy();
+      finish(null);
+    });
+    req.on("error", () => finish(null));
+  });
+}
+async function checkCompanionOnline(companion, timeoutMs = 1500) {
+  for (const wsUrl of companion.wsUrls) {
+    const statusUrl = wsUrlToStatusUrl(wsUrl);
+    if (!statusUrl) continue;
+    const status = await fetchStatusJson(statusUrl, timeoutMs);
+    if (status && status.sessionId === companion.sessionId) {
+      return {
+        ...companion,
+        workspaceName: status.workspaceName || companion.workspaceName,
+        hostName: status.hostName || companion.hostName,
+        hostColor: status.hostColor || companion.hostColor,
+        online: true,
+        activeUrl: wsUrl,
+        participants: status.participants
+      };
+    }
+  }
+  return {
+    ...companion,
+    online: false
+  };
+}
+
 // src/extension.ts
 var hostServer = null;
 var guestClient = null;
 var hostWatcher = null;
+var presenceTimer = null;
 var statusBar;
 var chatHistory = [];
+var activeHostRoot = null;
 function activate(context) {
+  const companionStore = new CompanionStore(context.globalState);
   const fsProvider = new PairFileSystemProvider();
   const editorSync = new EditorSyncManager();
   const cursorManager = new CursorManager(editorSync);
   const output = vscode4.window.createOutputChannel("VibeTogether");
+  let guestCompanionViews = [];
+  let presenceCheckInFlight = false;
+  async function refreshCompanionsPresence() {
+    const savedHost = companionStore.getHostWorkspaces();
+    const savedGuest = companionStore.getGuestWorkspaces();
+    if (savedGuest.length === 0) {
+      guestCompanionViews = [];
+      sidebar.updateState({
+        hostCompanions: savedHost,
+        guestCompanions: []
+      });
+      return;
+    }
+    if (presenceCheckInFlight) return;
+    presenceCheckInFlight = true;
+    try {
+      guestCompanionViews = await Promise.all(
+        savedGuest.map((c) => checkCompanionOnline(c, 1500))
+      );
+      sidebar.updateState({
+        hostCompanions: savedHost,
+        guestCompanions: guestCompanionViews
+      });
+    } finally {
+      presenceCheckInFlight = false;
+    }
+  }
+  async function handleMakeCompanion(participantId) {
+    if (!hostServer || !activeHostRoot) return;
+    const folder = vscode4.workspace.workspaceFolders?.[0];
+    if (!folder) return;
+    let hw = companionStore.getHostWorkspace(activeHostRoot);
+    if (!hw) {
+      hw = {
+        workspaceRoot: activeHostRoot,
+        workspaceName: folder.name,
+        sessionId: hostServer.sessionId,
+        token: hostServer.token,
+        port: hostServer.port,
+        autoHost: true,
+        members: [],
+        createdAt: Date.now()
+      };
+      await companionStore.upsertHostWorkspace(hw);
+    }
+    const res = hostServer.makeParticipantCompanion(participantId);
+    if (!res) return;
+    await companionStore.addHostMember(activeHostRoot, {
+      companionId: res.invite.companionId,
+      name: res.participant.name,
+      color: res.participant.color,
+      addedAt: Date.now()
+    });
+    sidebar.updateState({ hostCompanions: companionStore.getHostWorkspaces() });
+    vscode4.window.showInformationMessage(
+      `${res.participant.name} is now a Companion for "${folder.name}". Auto-host is enabled when you open this folder.`
+    );
+  }
   const sidebar = new SidebarViewProvider((action) => {
     switch (action.type) {
       case "startHost":
@@ -6114,6 +6586,65 @@ function activate(context) {
         break;
       case "openCodeRef":
         void openCodeRef(action.payload);
+        break;
+      case "makeCompanion":
+        if (action.payload) {
+          void handleMakeCompanion(action.payload);
+        }
+        break;
+      case "revokeCompanion":
+        if (action.payload && activeHostRoot) {
+          hostServer?.revokeCompanion(action.payload);
+          void companionStore.removeHostMember(activeHostRoot, action.payload).then(() => {
+            sidebar.updateState({
+              hostCompanions: companionStore.getHostWorkspaces()
+            });
+          });
+        }
+        break;
+      case "refreshCompanions":
+        void refreshCompanionsPresence();
+        break;
+      case "connectCompanion":
+        if (action.payload) {
+          const target = guestCompanionViews.find(
+            (c) => c.sessionId === action.payload
+          );
+          if (target && target.online && target.activeUrl) {
+            const url = `${target.activeUrl}?token=${target.token}`;
+            void joinSession(url, target.companionId);
+          } else {
+            vscode4.window.showWarningMessage(
+              "That companion workspace appears offline right now."
+            );
+          }
+        }
+        break;
+      case "removeGuestCompanion":
+        if (action.payload) {
+          void companionStore.removeGuestWorkspace(action.payload).then(() => refreshCompanionsPresence());
+        }
+        break;
+      case "removeHostCompanion":
+        if (action.payload) {
+          void companionStore.removeHostWorkspace(action.payload).then(() => {
+            sidebar.updateState({
+              hostCompanions: companionStore.getHostWorkspaces()
+            });
+          });
+        }
+        break;
+      case "toggleAutoHost":
+        if (action.payload) {
+          const existing = companionStore.getHostWorkspace(action.payload);
+          if (existing) {
+            void companionStore.setHostAutoHost(action.payload, !existing.autoHost).then(() => {
+              sidebar.updateState({
+                hostCompanions: companionStore.getHostWorkspaces()
+              });
+            });
+          }
+        }
         break;
     }
   });
@@ -6229,22 +6760,27 @@ function activate(context) {
     chatHistory = [...chatHistory.slice(-99), msg];
     sidebar.updateState({ chat: chatHistory });
   }
-  async function startHostSession() {
+  async function startHostSession(isAutoHost = false) {
     if (hostServer || guestClient) {
-      vscode4.window.showWarningMessage(
-        "A VibeTogether session is already active. Stop it first."
-      );
+      if (!isAutoHost) {
+        vscode4.window.showWarningMessage(
+          "A VibeTogether session is already active. Stop it first."
+        );
+      }
       return;
     }
     const folder = vscode4.workspace.workspaceFolders?.[0];
     if (!folder || folder.uri.scheme !== "file") {
-      vscode4.window.showErrorMessage(
-        "Open a local workspace folder before hosting a VibeTogether session."
-      );
+      if (!isAutoHost) {
+        vscode4.window.showErrorMessage(
+          "Open a local workspace folder before hosting a VibeTogether session."
+        );
+      }
       return;
     }
+    const savedCompanion = companionStore.getHostWorkspace(folder.uri.fsPath);
     const cfg = vscode4.workspace.getConfiguration("vibetogether");
-    const preferredPort = cfg.get("port", 48231);
+    const preferredPort = savedCompanion?.port || cfg.get("port", 48231);
     const readOnlyByDefault = cfg.get("readOnlyByDefault", false);
     const displayName = getDisplayName() || "Host";
     const cursorColor = getCursorColor();
@@ -6271,7 +6807,12 @@ function activate(context) {
           cursorManager.updateRemoteCursor(participantId, relPath, selections);
         },
         onLog: (line) => output.appendLine(`[Host] ${line}`)
-      }
+      },
+      savedCompanion ? {
+        fixedSessionId: savedCompanion.sessionId,
+        fixedToken: savedCompanion.token,
+        companionIds: savedCompanion.members.map((m) => m.companionId)
+      } : void 0
     );
     try {
       let port;
@@ -6281,6 +6822,7 @@ function activate(context) {
         port = await server.start(0);
       }
       hostServer = server;
+      activeHostRoot = folder.uri.fsPath;
       editorSync.setHostMode(folder.uri.fsPath, (relPath, edits) => {
         server.broadcastHostDocChange(relPath, edits);
       });
@@ -6300,7 +6842,9 @@ function activate(context) {
       hostWatcher.onDidDelete((uri) => pushFs(3, uri));
       const invites = server.getInviteLinks();
       const primaryInvite = invites.lan[0] || invites.local;
-      await vscode4.env.clipboard.writeText(primaryInvite);
+      if (!isAutoHost) {
+        await vscode4.env.clipboard.writeText(primaryInvite);
+      }
       sidebar.updateState({
         mode: "host",
         displayName,
@@ -6317,18 +6861,27 @@ function activate(context) {
         latencyMs: null,
         reconnecting: null,
         participants: server.getParticipants(),
-        chat: []
+        chat: [],
+        hostCompanions: companionStore.getHostWorkspaces()
       });
       updateStatusBar("host", 1);
-      vscode4.window.showInformationMessage(
-        `VibeTogether session started on port ${port}! Invite link copied to clipboard.`
-      );
+      if (isAutoHost) {
+        vscode4.window.showInformationMessage(
+          `VibeTogether auto-hosted companion workspace "${folder.name}" on port ${port}.`
+        );
+      } else {
+        vscode4.window.showInformationMessage(
+          `VibeTogether session started on port ${port}! Invite link copied to clipboard.`
+        );
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      vscode4.window.showErrorMessage(`Failed to start VibeTogether host: ${msg}`);
+      if (!isAutoHost) {
+        vscode4.window.showErrorMessage(`Failed to start VibeTogether host: ${msg}`);
+      }
     }
   }
-  async function joinSession(prefilledUrl) {
+  async function joinSession(prefilledUrl, companionId) {
     if (hostServer || guestClient) {
       vscode4.window.showWarningMessage(
         "A VibeTogether session is already active. Stop it first."
@@ -6416,6 +6969,22 @@ function activate(context) {
         sidebar.updateState({ latencyMs });
         updateStatusBar("guest", client.participants.length, { latencyMs });
       },
+      onCompanionInvite: (invite) => {
+        void (async () => {
+          const choice = await vscode4.window.showInformationMessage(
+            `${invite.hostName} made you a Companion for "${invite.workspaceName}". Save it for 1-tap connect whenever they're online?`,
+            "Save Companion",
+            "Not Now"
+          );
+          if (choice === "Save Companion") {
+            await companionStore.saveGuestInvite(invite);
+            await refreshCompanionsPresence();
+            vscode4.window.showInformationMessage(
+              `Saved Companion Workspace "${invite.workspaceName}".`
+            );
+          }
+        })();
+      },
       onDisconnected: (reason) => {
         cleanupSession();
         vscode4.window.showInformationMessage(
@@ -6452,8 +7021,11 @@ function activate(context) {
       onLog: (line) => output.appendLine(`[Guest] ${line}`)
     });
     try {
-      await client.connect(inviteUrl, displayName, cursorColor);
+      await client.connect(inviteUrl, displayName, cursorColor, false, companionId);
       guestClient = client;
+      if (companionId && client.sessionId) {
+        await companionStore.markGuestConnected(client.sessionId);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       vscode4.window.showErrorMessage(`Could not join session: ${msg}`);
@@ -6469,6 +7041,7 @@ function activate(context) {
       hostServer.stop();
       hostServer = null;
     }
+    activeHostRoot = null;
     if (guestClient) {
       guestClient.disconnect();
       guestClient = null;
@@ -6544,8 +7117,36 @@ function activate(context) {
       () => shareSelectionToChat()
     )
   );
+  sidebar.updateState({
+    hostCompanions: companionStore.getHostWorkspaces()
+  });
+  void refreshCompanionsPresence();
+  presenceTimer = setInterval(() => {
+    if (!hostServer && !guestClient && companionStore.getGuestWorkspaces().length > 0) {
+      void refreshCompanionsPresence();
+    }
+  }, 8e3);
+  context.subscriptions.push({
+    dispose: () => {
+      if (presenceTimer) {
+        clearInterval(presenceTimer);
+        presenceTimer = null;
+      }
+    }
+  });
+  const activeFolder = vscode4.workspace.workspaceFolders?.[0];
+  if (activeFolder && activeFolder.uri.scheme === "file") {
+    const saved = companionStore.getHostWorkspace(activeFolder.uri.fsPath);
+    if (saved && saved.autoHost) {
+      void startHostSession(true);
+    }
+  }
 }
 function deactivate() {
+  if (presenceTimer) {
+    clearInterval(presenceTimer);
+    presenceTimer = null;
+  }
   if (hostWatcher) {
     hostWatcher.dispose();
     hostWatcher = null;

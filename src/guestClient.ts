@@ -3,6 +3,7 @@ import { WebSocket } from 'ws';
 import {
   ChatMessage,
   CodeRef,
+  CompanionInvite,
   FsOp,
   FsStatResult,
   Participant,
@@ -31,6 +32,7 @@ export interface GuestClientCallbacks {
     participants: Participant[];
   }) => void;
   onLatencyChanged?: (latencyMs: number) => void;
+  onCompanionInvite?: (invite: CompanionInvite) => void;
   onParticipantsChanged: (participants: Participant[]) => void;
   onReadOnlyChanged: (readOnly: boolean) => void;
   onFsEvents: (changes: Array<{ type: number; path: string }>) => void;
@@ -59,6 +61,7 @@ export class GuestClient {
   private lastInviteUrl = '';
   private lastDisplayName = '';
   private lastColor?: string;
+  private lastCompanionId?: string;
 
   public participantId = '';
   public sessionId = '';
@@ -73,7 +76,8 @@ export class GuestClient {
     inviteUrl: string,
     displayName: string,
     color?: string,
-    isReconnect = false
+    isReconnect = false,
+    companionId?: string
   ): Promise<void> {
     const parsed = parseInviteUrl(inviteUrl);
     if (!parsed) {
@@ -85,6 +89,9 @@ export class GuestClient {
     this.lastInviteUrl = inviteUrl;
     this.lastDisplayName = displayName;
     this.lastColor = color;
+    if (companionId !== undefined) {
+      this.lastCompanionId = companionId;
+    }
     if (!isReconnect) {
       this.manualDisconnect = false;
       this.reconnectAttempt = 0;
@@ -101,6 +108,7 @@ export class GuestClient {
           token: parsed.token,
           name: displayName,
           color,
+          ...(this.lastCompanionId ? { companionId: this.lastCompanionId } : {}),
         });
 
         this.heartbeatTimer = setInterval(() => {
@@ -434,6 +442,10 @@ export class GuestClient {
           kind: msg.kind,
           codeRef: msg.codeRef,
         });
+        break;
+
+      case 'companion_invite':
+        this.callbacks.onCompanionInvite?.(msg.invite);
         break;
     }
   }
