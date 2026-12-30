@@ -572,12 +572,12 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
 
     function renderChatText(text) {
       const escaped = escapeHtml(text);
-      const re = /([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]{1,10}):(\d+)(?:-(\d+))?/g;
+      const re = /([A-Za-z0-9_./\\\\-]+\\.[A-Za-z0-9]{1,10}):(\\d+)(?:-(\\d+))?/g;
       return escaped.replace(re, (match, filePath, startLine, endLine) => {
         const end = endLine || startLine;
         return (
           '<span class="file-link" data-path="' +
-          filePath.replace(/\\/g, '/') +
+          filePath.replace(/\\\\/g, '/') +
           '" data-start="' +
           startLine +
           '" data-end="' +
